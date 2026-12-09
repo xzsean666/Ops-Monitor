@@ -49,6 +49,16 @@ _ops_get_host_ip() {
     echo "${final_ip}"
 }
 
+_ops_json_escape() {
+    local s="${1:-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\r'/ }"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\t'/ }"
+    printf '%s' "${s}"
+}
+
 # ------------------------------------------------------------------------------
 # 通用 HTTP POST 请求发送器 (带强超时约束)
 # ------------------------------------------------------------------------------
@@ -376,6 +386,7 @@ ops_webhook_send_service_slack() {
     local detail_msg="${4:-}"
     local is_recovered="${5:-0}"
     local restart_cmd="${6:-}"
+    local severity="${7:-}"
 
     local url
     url=$(ops_config_get "WEBHOOK_SLACK_URL" "")
@@ -389,6 +400,9 @@ ops_webhook_send_service_slack() {
     if [[ "${is_recovered}" == "1" ]]; then
         color="#2eb886"
         title="✅ [Ops-Monitor 恢复] 业务服务已恢复健康"
+    elif [[ "${severity}" == "WARNING" ]]; then
+        color="#ecb22e"
+        title="⚠️ [Ops-Monitor 预警] 业务服务局部降级或异常"
     else
         color="#e01e5a"
         title="🚨 [Ops-Monitor 告警] 业务服务健康探测异常与自愈"
@@ -398,7 +412,14 @@ ops_webhook_send_service_slack() {
     timestamp_str="$(date '+%Y-%m-%d %H:%M:%S')"
 
     local restart_display="未配置"
-    [[ -n "${restart_cmd}" ]] && restart_display="\`${restart_cmd}\`"
+    [[ -n "${restart_cmd}" ]] && restart_display="${restart_cmd}"
+
+    local esc_service esc_url esc_code esc_detail esc_restart
+    esc_service=$(_ops_json_escape "${service_name}")
+    esc_url=$(_ops_json_escape "${probe_url}")
+    esc_code=$(_ops_json_escape "${http_code}")
+    esc_detail=$(_ops_json_escape "${detail_msg}")
+    esc_restart=$(_ops_json_escape "${restart_display}")
 
     local payload
     payload=$(cat <<EOF
@@ -410,12 +431,12 @@ ops_webhook_send_service_slack() {
       "fields": [
         {"title": "主机节点", "value": "${host}", "short": true},
         {"title": "IP 地址", "value": "${ip_addr}", "short": true},
-        {"title": "服务名称", "value": "${service_name}", "short": true},
-        {"title": "HTTP 状态", "value": "${http_code}", "short": true},
-        {"title": "探测地址", "value": "${probe_url}", "short": false},
-        {"title": "自愈动作", "value": "${restart_display}", "short": true},
+        {"title": "服务名称", "value": "${esc_service}", "short": true},
+        {"title": "HTTP/自检状态", "value": "${esc_code}", "short": true},
+        {"title": "探测地址", "value": "${esc_url}", "short": false},
+        {"title": "自愈动作", "value": "${esc_restart}", "short": true},
         {"title": "发生时间", "value": "${timestamp_str}", "short": true},
-        {"title": "诊断详情", "value": "${detail_msg}", "short": false}
+        {"title": "诊断详情", "value": "${esc_detail}", "short": false}
       ],
       "footer": "Ops-Monitor Service Health Agent"
     }
@@ -433,6 +454,7 @@ ops_webhook_send_service_dingtalk() {
     local detail_msg="${4:-}"
     local is_recovered="${5:-0}"
     local restart_cmd="${6:-}"
+    local severity="${7:-}"
 
     local url
     url=$(ops_config_get "WEBHOOK_DINGTALK_URL" "")
@@ -446,17 +468,30 @@ ops_webhook_send_service_dingtalk() {
     host=$(_ops_get_hostname)
     ip_addr=$(_ops_get_host_ip)
 
+    local esc_service esc_url esc_code esc_detail esc_restart
+    esc_service=$(_ops_json_escape "${service_name}")
+    esc_url=$(_ops_json_escape "${probe_url}")
+    esc_code=$(_ops_json_escape "${http_code}")
+    esc_detail=$(_ops_json_escape "${detail_msg}")
+    esc_restart=$(_ops_json_escape "${restart_cmd}")
+
     local title text timestamp_str
     timestamp_str="$(date '+%Y-%m-%d %H:%M:%S')"
 
     if [[ "${is_recovered}" == "1" ]]; then
         title="✅ [Ops-Monitor 恢复] 业务服务已恢复正常"
-        text="### ✅ [Ops-Monitor 恢复] 业务服务已恢复正常\n- **主机节点**: ${host}\n- **IP 地址**: ${ip_addr}\n- **服务名称**: ${service_name}\n- **探测地址**: ${probe_url}\n- **HTTP 状态**: <font color=\"#34a853\">${http_code}</font>\n- **诊断详情**: ${detail_msg}\n- **恢复时间**: ${timestamp_str}\n"
+        text="### ✅ [Ops-Monitor 恢复] 业务服务已恢复正常\n- **主机节点**: ${host}\n- **IP 地址**: ${ip_addr}\n- **服务名称**: ${esc_service}\n- **探测地址**: ${esc_url}\n- **状态**: <font color=\"#34a853\">${esc_code}</font>\n- **诊断详情**: ${esc_detail}\n- **恢复时间**: ${timestamp_str}\n"
     else
-        title="🚨 [Ops-Monitor 告警] 业务服务健康探测异常与自愈"
+        local icon="🚨" level_label="告警" color_hex="#d93025"
+        if [[ "${severity}" == "WARNING" ]]; then
+            icon="⚠️"
+            level_label="预警"
+            color_hex="#f29900"
+        fi
+        title="${icon} [Ops-Monitor ${level_label}] 业务服务健康探测异常"
         local restart_desc="无自愈动作"
-        [[ -n "${restart_cmd}" ]] && restart_desc="执行: \`${restart_cmd}\`"
-        text="### 🚨 [Ops-Monitor 告警] 业务服务健康探测异常\n- **主机节点**: ${host}\n- **IP 地址**: ${ip_addr}\n- **服务名称**: ${service_name}\n- **探测地址**: ${probe_url}\n- **HTTP 状态**: <font color=\"#d93025\">${http_code}</font>\n- **自愈机制**: ${restart_desc}\n- **诊断详情**: ${detail_msg}\n- **告警时间**: ${timestamp_str}\n"
+        [[ -n "${esc_restart}" ]] && restart_desc="${esc_restart}"
+        text="### ${icon} [Ops-Monitor ${level_label}] 业务服务健康探测异常\n- **主机节点**: ${host}\n- **IP 地址**: ${ip_addr}\n- **服务名称**: ${esc_service}\n- **探测地址**: ${esc_url}\n- **状态**: <font color=\"${color_hex}\">${esc_code}</font>\n- **自愈机制**: ${restart_desc}\n- **诊断详情**: ${esc_detail}\n- **告警时间**: ${timestamp_str}\n"
     fi
 
     local payload
@@ -480,6 +515,7 @@ ops_webhook_send_service_feishu() {
     local detail_msg="${4:-}"
     local is_recovered="${5:-0}"
     local restart_cmd="${6:-}"
+    local severity="${7:-}"
 
     local url
     url=$(ops_config_get "WEBHOOK_FEISHU_URL" "")
@@ -495,6 +531,9 @@ ops_webhook_send_service_feishu() {
     if [[ "${is_recovered}" == "1" ]]; then
         template="green"
         title="✅ [Ops-Monitor 恢复] 业务服务已恢复健康"
+    elif [[ "${severity}" == "WARNING" ]]; then
+        template="orange"
+        title="⚠️ [Ops-Monitor 预警] 业务服务局部降级或异常"
     else
         template="red"
         title="🚨 [Ops-Monitor 告警] 业务服务健康探测异常与自愈"
@@ -502,6 +541,13 @@ ops_webhook_send_service_feishu() {
 
     local restart_desc="未配置"
     [[ -n "${restart_cmd}" ]] && restart_desc="${restart_cmd}"
+
+    local esc_service esc_url esc_code esc_detail esc_restart
+    esc_service=$(_ops_json_escape "${service_name}")
+    esc_url=$(_ops_json_escape "${probe_url}")
+    esc_code=$(_ops_json_escape "${http_code}")
+    esc_detail=$(_ops_json_escape "${detail_msg}")
+    esc_restart=$(_ops_json_escape "${restart_desc}")
 
     local payload
     payload=$(cat <<EOF
@@ -517,7 +563,7 @@ ops_webhook_send_service_feishu() {
         "tag": "div",
         "text": {
           "tag": "lark_md",
-          "content": "**主机节点**: ${host}\n**IP 地址**: ${ip_addr}\n**服务名称**: ${service_name}\n**HTTP 状态**: ${http_code}\n**探测地址**: ${probe_url}\n**自愈动作**: ${restart_desc}\n**发生时间**: ${timestamp_str}\n**诊断信息**: ${detail_msg}"
+          "content": "**主机节点**: ${host}\n**IP 地址**: ${ip_addr}\n**服务名称**: ${esc_service}\n**状态**: ${esc_code}\n**探测地址**: ${esc_url}\n**自愈动作**: ${esc_restart}\n**发生时间**: ${timestamp_str}\n**诊断信息**: ${esc_detail}"
         }
       }
     ]
@@ -535,6 +581,7 @@ ops_webhook_send_service_wecom() {
     local detail_msg="${4:-}"
     local is_recovered="${5:-0}"
     local restart_cmd="${6:-}"
+    local severity="${7:-}"
 
     local url
     url=$(ops_config_get "WEBHOOK_WECOM_URL" "")
@@ -544,15 +591,27 @@ ops_webhook_send_service_wecom() {
     host=$(_ops_get_hostname)
     ip_addr=$(_ops_get_host_ip)
 
+    local esc_service esc_url esc_code esc_detail esc_restart
+    esc_service=$(_ops_json_escape "${service_name}")
+    esc_url=$(_ops_json_escape "${probe_url}")
+    esc_code=$(_ops_json_escape "${http_code}")
+    esc_detail=$(_ops_json_escape "${detail_msg}")
+    esc_restart=$(_ops_json_escape "${restart_cmd}")
+
     local timestamp_str text
     timestamp_str="$(date '+%Y-%m-%d %H:%M:%S')"
 
     if [[ "${is_recovered}" == "1" ]]; then
-        text="### ✅ [Ops-Monitor 恢复] 业务服务已恢复健康\n> **主机节点**: <font color=\"comment\">${host}</font>\n> **IP 地址**: <font color=\"comment\">${ip_addr}</font>\n> **服务名称**: <font color=\"info\">${service_name}</font>\n> **HTTP 状态**: <font color=\"info\">${http_code}</font>\n> **探测地址**: ${probe_url}\n> **诊断详情**: ${detail_msg}\n> **恢复时间**: ${timestamp_str}"
+        text="### ✅ [Ops-Monitor 恢复] 业务服务已恢复健康\n> **主机节点**: <font color=\"comment\">${host}</font>\n> **IP 地址**: <font color=\"comment\">${ip_addr}</font>\n> **服务名称**: <font color=\"info\">${esc_service}</font>\n> **状态**: <font color=\"info\">${esc_code}</font>\n> **探测地址**: ${esc_url}\n> **诊断详情**: ${esc_detail}\n> **恢复时间**: ${timestamp_str}"
     else
         local restart_desc="未配置"
-        [[ -n "${restart_cmd}" ]] && restart_desc="\`${restart_cmd}\`"
-        text="### 🚨 [Ops-Monitor 告警] 业务服务健康探测异常与自愈\n> **主机节点**: <font color=\"comment\">${host}</font>\n> **IP 地址**: <font color=\"comment\">${ip_addr}</font>\n> **服务名称**: <font color=\"warning\">${service_name}</font>\n> **HTTP 状态**: <font color=\"warning\">${http_code}</font>\n> **探测地址**: ${probe_url}\n> **自愈动作**: ${restart_desc}\n> **诊断详情**: ${detail_msg}\n> **发生时间**: ${timestamp_str}"
+        [[ -n "${esc_restart}" ]] && restart_desc="${esc_restart}"
+        local icon="🚨" level_label="告警"
+        if [[ "${severity}" == "WARNING" ]]; then
+            icon="⚠️"
+            level_label="预警"
+        fi
+        text="### ${icon} <font color=\"warning\">[Ops-Monitor ${level_label}]</font> 业务服务健康探测异常\n> **主机节点**: <font color=\"comment\">${host}</font>\n> **IP 地址**: <font color=\"comment\">${ip_addr}</font>\n> **服务名称**: <font color=\"warning\">${esc_service}</font>\n> **状态**: <font color=\"warning\">${esc_code}</font>\n> **探测地址**: ${esc_url}\n> **自愈动作**: ${restart_desc}\n> **诊断详情**: ${esc_detail}\n> **发生时间**: ${timestamp_str}"
     fi
 
     local payload

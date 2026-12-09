@@ -38,6 +38,29 @@ OPS_VALID_CONFIG_KEYS=(
     "SERVICE_HEALTH_COOLDOWN_MINUTES"
     "SERVICE_HEALTH_TIMEOUT_SECONDS"
     "ALERT_CONTAINER_MEM_THRESHOLD"
+    "SELF_CHECK_INTERVAL_SEC"
+    "PROBE_HTTP_TIMEOUT_SEC"
+    "CONTAINER_UNHEALTHY_PENDING"
+    "SELF_CHECK_ERROR_PENDING"
+    "SELF_CHECK_DEGRADED_PENDING"
+    "RESOLVE_STABLE_COUNT"
+    "ALERT_REPEAT_BACKOFF_SEC"
+    "ALERT_ESCALATE_BYPASS_COOLDOWN"
+    "ENABLE_INHIBITION"
+    "SEND_RESOLVED_ALERTS"
+    "AUTO_RESTART_MAX_ATTEMPTS"
+    "AUTO_RESTART_BACKOFF_SEC"
+    "FLAP_WINDOW_SEC"
+    "FLAP_MAX_RESTARTS"
+    "FLAP_COOLDOWN_SEC"
+    "STARTUP_ALLOW_DEGRADED"
+    "STARTUP_HEALTH_WAIT_SEC"
+    "STARTUP_SELF_CHECK_RETRIES"
+    "STARTUP_RETRY_INTERVAL_SEC"
+    "PREFLIGHT_MIN_FREE_DISK_MB"
+    "PREFLIGHT_LOCAL_DB_WAIT_SEC"
+    "DOCKER_SERVICE_LABEL"
+    "ORPHAN_CONTAINER_ALERT"
 )
 
 # ------------------------------------------------------------------------------
@@ -143,6 +166,36 @@ ops_config_validate_val() {
         SERVICE_HEALTH_CHECKS)
             if [[ -n "${val}" ]] && [[ "${val}" =~ [\`\$\&\<\>] ]]; then
                 ops_log_err "SERVICE_HEALTH_CHECKS 包含非法特殊字符: '${val}'"
+                return 1
+            fi
+            ;;
+        SELF_CHECK_INTERVAL_SEC|PROBE_HTTP_TIMEOUT_SEC|CONTAINER_UNHEALTHY_PENDING|SELF_CHECK_ERROR_PENDING|SELF_CHECK_DEGRADED_PENDING|RESOLVE_STABLE_COUNT|FLAP_WINDOW_SEC|FLAP_MAX_RESTARTS|FLAP_COOLDOWN_SEC|STARTUP_HEALTH_WAIT_SEC|STARTUP_SELF_CHECK_RETRIES|STARTUP_RETRY_INTERVAL_SEC|PREFLIGHT_LOCAL_DB_WAIT_SEC)
+            if ! [[ "${val}" =~ ^[0-9]+$ ]] || [[ "${val}" -lt 1 ]]; then
+                ops_log_err "${key} 必须为大于等于 1 的正整数 (当前: '${val}')"
+                return 1
+            fi
+            ;;
+        AUTO_RESTART_MAX_ATTEMPTS|PREFLIGHT_MIN_FREE_DISK_MB)
+            if ! [[ "${val}" =~ ^[0-9]+$ ]] || [[ "${val}" -lt 0 ]]; then
+                ops_log_err "${key} 必须为大于等于 0 的整数 (当前: '${val}')"
+                return 1
+            fi
+            ;;
+        ALERT_REPEAT_BACKOFF_SEC|AUTO_RESTART_BACKOFF_SEC)
+            if ! [[ "${val}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+                ops_log_err "${key} 必须为逗号分隔的非负整数序列 (如 600,1800,3600，当前: '${val}')"
+                return 1
+            fi
+            ;;
+        ALERT_ESCALATE_BYPASS_COOLDOWN|ENABLE_INHIBITION|SEND_RESOLVED_ALERTS|STARTUP_ALLOW_DEGRADED|ORPHAN_CONTAINER_ALERT)
+            if [[ "${val}" != "true" && "${val}" != "false" ]]; then
+                ops_log_err "${key} 必须为 true 或 false (当前: '${val}')"
+                return 1
+            fi
+            ;;
+        DOCKER_SERVICE_LABEL)
+            if [[ -n "${val}" ]] && [[ "${val}" =~ [\"\'\`\$\;\|\&\<\>] ]]; then
+                ops_log_err "DOCKER_SERVICE_LABEL 包含非法字符: '${val}'"
                 return 1
             fi
             ;;

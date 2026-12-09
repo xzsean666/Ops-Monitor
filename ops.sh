@@ -37,6 +37,10 @@ source "${_OPS_ROOT}/lib/render.sh"
 source "${_OPS_ROOT}/lib/node_mgr.sh"
 # shellcheck source=lib/docker.sh
 source "${_OPS_ROOT}/lib/docker.sh"
+# shellcheck source=lib/self_check.sh
+source "${_OPS_ROOT}/lib/self_check.sh"
+# shellcheck source=lib/service_registry.sh
+source "${_OPS_ROOT}/lib/service_registry.sh"
 # shellcheck source=lib/service_health.sh
 source "${_OPS_ROOT}/lib/service_health.sh"
 unset _OPS_ROOT
@@ -58,8 +62,12 @@ ${COLOR_BOLD}本地监控与可视化:${COLOR_RESET}
   ${COLOR_CYAN}ops history <cpu|mem|disk|net>${COLOR_RESET}
                               以高精度 ASCII 坐标系绘制过去 24 小时的历史指标大图
 
-${COLOR_BOLD}业务服务健康探测与自愈 (Service Health):${COLOR_RESET}
-  ${COLOR_CYAN}ops health${COLOR_RESET}, ${COLOR_CYAN}ops service${COLOR_RESET}           [推荐] 实时探测所有配置的 HTTP 服务健康状态与自愈动作
+${COLOR_BOLD}业务服务三层健康探测与自愈 (Service Health - API Spec v1.0):${COLOR_RESET}
+  ${COLOR_CYAN}ops health${COLOR_RESET}, ${COLOR_CYAN}ops service${COLOR_RESET}           [推荐] 查看三层健康大盘 (Docker + /health + /internal/self-check)
+  ${COLOR_CYAN}ops health register ...${COLOR_RESET}         注册容器化服务实例 (自动提取 .env 中的 PORT/CONTAINER/TOKEN)
+  ${COLOR_CYAN}ops health verify <id>${COLOR_RESET}          执行前置检查 + /health + /internal/self-check?mode=full 验真
+  ${COLOR_CYAN}ops health silence <id> <秒|off>${COLOR_RESET} 设置/解除维护静默 (发布重启期间屏蔽误告警)
+  ${COLOR_CYAN}ops health <list|logs|unregister>${COLOR_RESET} 管理已注册服务实例与查看容器日志
 
 ${COLOR_BOLD}Docker 容器实时资源监控 (Docker Stats):${COLOR_RESET}
   ${COLOR_CYAN}ops docker${COLOR_RESET}, ${COLOR_CYAN}ops ps${COLOR_RESET}            [推荐] 实时查看所有 Docker 容器的 CPU、内存、I/O 等资源占用快照
@@ -484,7 +492,13 @@ main() {
             fi
             ;;
         health|service|services|probe)
-            ops_service_health_cli "$@"
+            local active
+            active=$(ops_node_get_active)
+            if [[ "${active}" != "local" ]]; then
+                ops_node_health "${active}" "$@"
+            else
+                ops_service_health_cli "$@"
+            fi
             ;;
         switch|select|s)
             ops_node_switch
@@ -613,6 +627,9 @@ main() {
                 alert)
                     ops_node_alert "$@"
                     ;;
+                health|service)
+                    ops_node_health "$@"
+                    ;;
                 docker|ps|stats)
                     ops_node_docker "$@"
                     ;;
@@ -632,7 +649,7 @@ main() {
                     ops_node_uninstall "$1" "${2:-}"
                     ;;
                 *)
-                    echo "用法: ops node <add|list|switch|use|import-ssh|status|docker|alert|dashboard|connect|deploy|update-all|uninstall|remove> [参数]"
+                    echo "用法: ops node <add|list|switch|use|import-ssh|status|docker|alert|health|dashboard|connect|deploy|update-all|uninstall|remove> [参数]"
                     ;;
             esac
             ;;

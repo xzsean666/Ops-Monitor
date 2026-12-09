@@ -366,10 +366,56 @@ ops_node_alert() {
     target="${node_info%%|*}"
     opts="${node_info#*|}"
 
+    local quoted_args=""
+    if [[ $# -gt 0 ]]; then
+        printf -v quoted_args '%q ' "$@"
+    fi
+
     # shellcheck disable=SC2086
     ssh ${opts} "${target}" "
         if command -v ops >/dev/null 2>&1; then
-            ops alert $*
+            ops alert ${quoted_args}
+        else
+            echo '远程主机未安装 Ops-Monitor，请先执行 ops node deploy ${name}'
+        fi
+    "
+}
+
+# ------------------------------------------------------------------------------
+# 6.1.1 远程查看或管理目标节点三层服务健康检查 (ops node health <name> [args...])
+# ------------------------------------------------------------------------------
+ops_node_health() {
+    local name="${1:-}"
+    shift 2>/dev/null || true
+
+    if [[ -z "${name}" ]]; then
+        name=$(ops_node_get_active)
+    fi
+
+    if [[ "${name}" == "local" ]]; then
+        ops_service_health_cli "$@"
+        return 0
+    fi
+
+    local node_info
+    node_info=$(_ops_node_find "${name}") || {
+        ops_log_err "未找到节点 '${name}'"
+        return 1
+    }
+
+    local target opts
+    target="${node_info%%|*}"
+    opts="${node_info#*|}"
+
+    local quoted_args=""
+    if [[ $# -gt 0 ]]; then
+        printf -v quoted_args '%q ' "$@"
+    fi
+
+    # shellcheck disable=SC2086
+    ssh ${opts} "${target}" "
+        if command -v ops >/dev/null 2>&1; then
+            ops health ${quoted_args}
         else
             echo '远程主机未安装 Ops-Monitor，请先执行 ops node deploy ${name}'
         fi

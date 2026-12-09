@@ -42,6 +42,8 @@ TEST_FILES=(
     "test_packaging.sh"
     "test_daemon_prompt.sh"
     "test_node_mgr.sh"
+    "test_self_check.sh"
+    "test_service_registry.sh"
     "test_service_health.sh"
 )
 

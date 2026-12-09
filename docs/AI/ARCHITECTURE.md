@@ -77,7 +77,10 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 ├── lib/
 │   ├── collector.sh        # 指标采集核心（procfs 与 df 解析）
 │   ├── render.sh           # ANSI / UTF-8 字符图形渲染（Sparklines、Braille 点阵图）
-│   ├── docker.sh           # Docker 容器实时资源监控与 TUI 渲染引擎
+│   ├── docker.sh           # Docker 容器实时资源监控与 TUI 渲染引擎（含 Health/Restart/API 状态）
+│   ├── self_check.sh       # 零依赖纯 AWK JSON 解析与 /health + /internal/self-check 探针引擎
+│   ├── service_registry.sh # 容器化服务实例注册中心（services.d/*.conf，.env 自动解析）
+│   ├── service_health.sh   # 三层服务健康巡检、根因抑制与防震荡自愈引擎
 │   ├── node_mgr.sh         # 远程 SSH 多节点集群管理与一键切换中心
 │   ├── alert.sh            # 告警规则评估、连续触发计数器、冷却抑制
 │   ├── webhook.sh          # Webhook 适配器（DingTalk HMAC 加签、Slack Payload 封装）
@@ -317,8 +320,17 @@ WEBHOOK_FEISHU_URL=""
   ops status              输出紧凑的单次健康体检报告 (适合 MOTD / 批量探测)
 
 Docker 容器实时监控 (Docker Stats):
-  ops docker, ops ps      [推荐] 实时查看所有 Docker 容器的 CPU、内存、I/O 等资源占用快照
+  ops docker, ops ps      [推荐] 实时查看所有 Docker 容器的 CPU、内存、I/O、Health 与自检状态快照
   ops docker -w, --live   启动动态实时刷新看板 (每 2 秒原位刷新，按 q 退出)
+
+三层服务健康检查与自愈 (Service Health - API Spec v1.0):
+  ops health, ops service [推荐] 查看三层健康大盘 (Docker + /health + /internal/self-check)
+  ops health register ... 注册容器化服务实例 (自动解析 .env 中的 PORT/CONTAINER/TOKEN)
+  ops health verify <id>  执行前置依赖检查 + /health + /internal/self-check?mode=full 验真
+  ops health silence <id> <秒|off>
+                          设置/解除维护静默 (发布重启期间屏蔽告警与自动重启)
+  ops health <list|logs|unregister>
+                          管理已注册服务实例与查看容器日志
 
 告警中心与极简控制 (Alert Center):
   ops alert, ops alert status

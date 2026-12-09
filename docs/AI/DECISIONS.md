@@ -74,3 +74,14 @@
   - 导入解析时采用严格白名单参数键值校验与参数清洗，绝对禁止使用 `eval` 动态执行代码。
 - **影响与后果**：
   - 优点：跨机器部署一键导入导出，且从架构层面杜绝任意命令注入风险。
+
+---
+
+## ADR-008: 统一三层服务健康自检 API 规范 (v1.0) 与纯 AWK 零依赖解析
+- **状态**：ACCEPTED
+- **背景**：参考 `ops/guardian` 的三层监控规范（Docker 容器 + `/health` + `/internal/self-check`），需要让 Ops-Monitor 对 Docker 部署的后端程序具备统一深度自检、根因抑制、防震荡熔断与发布验真能力，同时绝不能打破 Ops-Monitor 零 Python/jq 运行时依赖的核心定位。
+- **决策**：
+  - 采用纯 `awk` 状态机解析 `GET /internal/self-check` JSON 响应（`schemaVersion: "1.0"`），通过 `docker inspect --format` 获取容器健康与重启指标，通过 Bash `/dev/tcp` + `nc` 降级执行前置端口检查。
+  - 在 `${OPS_CONFIG_DIR}/services.d/<id>.conf` 维护 `0600` 权限实例注册表（不落盘明文 `INTERNAL_HEALTH_TOKEN`，运行时动态从 `.env` 安全读取），并保持对旧版 `SERVICE_HEALTH_CHECKS` 配置的完全向后兼容。
+- **影响与后果**：
+  - 优点：在保持零外部依赖与 `<15MB` 内存占用的同时，实现与 Guardian 完全一致的 API 通信契约与高可靠自愈闭环。

@@ -40,7 +40,8 @@ trap cleanup EXIT
 # 3. 创建目标目录
 echo "[INFO] 正在部署核心程序文件至 ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}/config" "${INSTALL_DIR}/lib" "${INSTALL_DIR}/systemd"
-mkdir -p "${CONFIG_DIR}"
+mkdir -p "${CONFIG_DIR}" "${CONFIG_DIR}/services.d"
+chmod 700 "${CONFIG_DIR}/services.d"
 mkdir -p "${DATA_DIR}/current" "${DATA_DIR}/state"
 
 # 4. 同步核心文件

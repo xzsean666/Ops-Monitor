@@ -38,6 +38,21 @@
                     │
                     v
               [TASK-013: Docker 容器实时资源监控 (ops docker)] (依赖 008, 007)
+                    │
+                    v
+              [TASK-014: 统一自检 API 规范与纯 AWK 解析引擎] (依赖 001, 013)
+                    │
+                    v
+              [TASK-015: 容器化服务注册中心 services.d] (依赖 002, 014)
+                    │
+                    v
+              [TASK-016: 三层健康巡检、根因抑制与熔断自愈] (依赖 005, 014, 015)
+                    │
+                    v
+              [TASK-017: docker/health CLI 升级与 verify 验真] (依赖 013, 016)
+                    │
+                    v
+              [TASK-018: 自动化测试、打包兼容与文档收尾] (依赖 014 ~ 017)
 ```
 
 ---
@@ -59,5 +74,10 @@
 | [TASK-011](tasks/TASK-011.md) | 自动化测试与全链路验证 | 构建单元测试与 Mock procfs 测试集，验证安装、采集、渲染与升级闭环 | `DONE` | TASK-001 ~ TASK-010 |
 | [TASK-012](tasks/TASK-012.md) | 告警中心统一 CLI 与极简管理 | 统一 `ops alert` 综合状态卡片、快捷阈值设置、Webhook 配置与守护控制 | `DONE` | TASK-006, TASK-008 |
 | [TASK-013](tasks/TASK-013.md) | Docker 容器实时资源监控 | 实现 `lib/docker.sh` (ops docker 实时快照、Live 刷新、未安装优雅降级) | `DONE` | TASK-008, TASK-007 |
+| [TASK-014](tasks/TASK-014.md) | 统一自检 API 规范与纯 AWK 解析引擎 | 新增 `docs/API_SPEC.md` 与 `lib/self_check.sh` (`/health` & `/internal/self-check` 协议) | `DONE` | TASK-001, TASK-013 |
+| [TASK-015](tasks/TASK-015.md) | 容器化服务注册中心与配置升级 | 实现 `lib/service_registry.sh` (`.env` 解析、冲突校验、`services.d/*.conf` 0600 隔离) | `DONE` | TASK-002, TASK-014 |
+| [TASK-016](tasks/TASK-016.md) | 三层健康巡检、根因抑制与熔断自愈 | 升级 `lib/service_health.sh` 与 `lib/webhook.sh` (三层探针、根因抑制、退避冷却、防震荡、静默) | `DONE` | TASK-005, TASK-014, TASK-015 |
+| [TASK-017](tasks/TASK-017.md) | docker/health CLI 升级与 verify 验真 | 升级 `ops docker` 与 `ops health`，新增 `verify`/`silence`/`logs` 与 `ops_node_health` 远程代理 | `DONE` | TASK-013, TASK-016 |
+| [TASK-018](tasks/TASK-018.md) | 自动化测试、打包兼容与文档收尾 | 新增/扩展 15 个测试套件、验证 `.deb` 打包与更新架构文档 | `DONE` | TASK-014 ~ TASK-017 |
 
 

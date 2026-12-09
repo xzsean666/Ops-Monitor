@@ -121,4 +121,197 @@ echo "  [PASS] 多服务分号/换行分隔配置全量解析测试通过"
 ops_service_health_cli >/dev/null
 echo "  [PASS] ops_service_health_cli 格式化输出正常"
 
+# ==============================================================================
+# 10. 三层注册实例健康检查、根因抑制、震荡熔断与 verify 验真测试
+# ==============================================================================
+export OPS_CONFIG_DIR="${TMP_DIR}/config"
+export OPS_SERVICES_DIR="${TMP_DIR}/services.d"
+export OPS_RUN_DIR="${TMP_DIR}/run"
+export OPS_CONFIG_FILE="${TMP_DIR}/config/ops.conf"
+mkdir -p "${OPS_CONFIG_DIR}" "${OPS_SERVICES_DIR}" "${OPS_RUN_DIR}"
+touch "${OPS_CONFIG_FILE}"
+
+# 构造项目 .env 与注册实例
+mkdir -p "${TMP_DIR}/app"
+cat > "${TMP_DIR}/app/.env" <<'EOF'
+PORT=4200
+BACKEND_CONTAINER_NAME=demo-api
+STAGE=production
+INTERNAL_HEALTH_TOKEN=demo_internal_token_987654321
+EOF
+ops_registry_register --id demo --dir "${TMP_DIR}/app" --env .env >/dev/null
+
+# Mock docker 脚本 (可控运行状态与重启计数)
+DOCKER_STATE_FILE="${TMP_DIR}/mock_docker.state"
+echo "running" > "${DOCKER_STATE_FILE}"
+DOCKER_RESTART_LOG="${TMP_DIR}/mock_docker_restarts.log"
+: > "${DOCKER_RESTART_LOG}"
+
+MOCK_DOCKER="${TMP_DIR}/mock_docker_3tier"
+cat > "${MOCK_DOCKER}" <<EOF
+#!/usr/bin/env bash
+st=\$(cat "${DOCKER_STATE_FILE}")
+if [[ "\$1" == "info" ]]; then
+    exit 0
+elif [[ "\$1" == "inspect" ]]; then
+    if [[ "\${st}" == "running" ]]; then
+        echo "true|running|healthy|false|0|0|2026-12-09T00:00:00Z"
+    else
+        echo "false|exited|unhealthy|true|3|137|2026-12-09T00:00:00Z"
+    fi
+elif [[ "\$1" == "restart" ]]; then
+    echo "restart" >> "${DOCKER_RESTART_LOG}"
+    exit 0
+elif [[ "\$1" == "stats" ]]; then
+    exit 0
+fi
+EOF
+chmod +x "${MOCK_DOCKER}"
+export OPS_DOCKER_CMD="${MOCK_DOCKER}"
+
+# Mock curl (根据 URL 区分 /health 与 /internal/self-check)
+MOCK_SC_MODE="ok"
+curl() {
+    local out_file="" url=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o) out_file="$2"; shift 2 ;;
+            http://*|https://*) url="$1"; shift ;;
+            *) shift ;;
+        esac
+    done
+    if [[ "${url}" == *"/internal/self-check"* ]]; then
+        if [[ "${MOCK_SC_MODE}" == "ok" ]]; then
+            [[ -n "${out_file}" ]] && printf '{"schemaVersion":"1.0","overallStatus":"ok","summary":{"total":2,"ok":2,"degraded":0,"error":0,"skipped":0},"checks":{"database":{"status":"ok","criticality":"critical","category":"database","message":"ok"},"scheduler":{"status":"ok","criticality":"critical","category":"scheduler","message":"ok"}}}' > "${out_file}"
+            printf "200\t0.012"
+        elif [[ "${MOCK_SC_MODE}" == "db_down" ]]; then
+            [[ -n "${out_file}" ]] && printf '{"schemaVersion":"1.0","overallStatus":"error","summary":{"total":2,"ok":0,"degraded":0,"error":2,"skipped":0},"checks":{"database":{"status":"error","criticality":"critical","category":"database","message":"conn refused"},"scheduler":{"status":"error","criticality":"critical","category":"scheduler","message":"db unavailable"}}}' > "${out_file}"
+            printf "503\t0.025"
+        elif [[ "${MOCK_SC_MODE}" == "degraded" ]]; then
+            [[ -n "${out_file}" ]] && printf '{"schemaVersion":"1.0","overallStatus":"degraded","summary":{"total":2,"ok":1,"degraded":1,"error":0,"skipped":0},"checks":{"database":{"status":"ok","criticality":"critical","category":"database","message":"ok"},"coingecko":{"status":"degraded","criticality":"non_critical","category":"external_api","message":"429 rate limit"}}}' > "${out_file}"
+            printf "200\t0.030"
+        fi
+    else
+        [[ -n "${out_file}" ]] && printf '{"status":"ok"}' > "${out_file}"
+        printf "200\t0.005"
+    fi
+}
+
+# 10.1 全部正常场景
+SERVICE_WEBHOOK_CALLS=0
+OPS_CONF["SERVICE_HEALTH_CHECKS"]=""
+OPS_CONF["SELF_CHECK_INTERVAL_SEC"]="1"
+ops_service_health_evaluate_all 1
+[[ "$(ops_service_health_get_overall_status)" == "NORMAL" ]] || {
+    echo "  [FAIL] 全正常三层巡检状态应为 NORMAL, 实际: $(ops_service_health_get_overall_status)"; exit 1
+}
+echo "  [PASS] 三层全正常巡检测试通过 (NORMAL)"
+
+# 10.2 根因抑制测试 (database error 应抑制 scheduler 告警，仅发 database 告警)
+MOCK_SC_MODE="db_down"
+OPS_CONF["SELF_CHECK_ERROR_PENDING"]="1"
+SERVICE_WEBHOOK_CALLS=0
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 1 ]] || {
+    echo "  [FAIL] database error 时应抑制 scheduler，仅发送 1 次告警, 实际: ${SERVICE_WEBHOOK_CALLS}"; exit 1
+}
+echo "  [PASS] 根因抑制 (database error -> 抑制 scheduler) 测试通过"
+
+# 10.3 维护静默测试 (silence 期间不触发告警与重启)
+MOCK_SC_MODE="ok"
+ops_service_silence demo 120 >/dev/null
+echo "exited" > "${DOCKER_STATE_FILE}"
+OPS_CONF["CONTAINER_UNHEALTHY_PENDING"]="1"
+SERVICE_WEBHOOK_CALLS=0
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 0 ]] || {
+    echo "  [FAIL] 维护静默期不应触发告警, 实际: ${SERVICE_WEBHOOK_CALLS}"; exit 1
+}
+[[ $(wc -l < "${DOCKER_RESTART_LOG}") -eq 0 ]] || {
+    echo "  [FAIL] 维护静默期不应触发自动重启"; exit 1
+}
+ops_service_silence demo off >/dev/null
+echo "  [PASS] 维护静默 (silence) 屏蔽告警与重启测试通过"
+
+# 10.4 容器故障防震荡熔断测试 (FLAP_MAX_RESTARTS=2)
+OPS_CONF["AUTO_RESTART_MAX_ATTEMPTS"]="5"
+OPS_CONF["AUTO_RESTART_BACKOFF_SEC"]="0"
+OPS_CONF["FLAP_MAX_RESTARTS"]="2"
+OPS_CONF["FLAP_WINDOW_SEC"]="900"
+OPS_CONF["FLAP_COOLDOWN_SEC"]="600"
+ops_service_health_evaluate_all 1
+sleep 1
+ops_service_health_evaluate_all 1
+sleep 1
+ops_service_health_evaluate_all 1
+_ops_service_load_state
+flap_until="${OPS_SERVICE_STATE[INST_demo_FLAP_UNTIL]:-0}"
+[[ "${flap_until}" -gt 0 ]] || { echo "  [FAIL] 未触发震荡熔断 FLAP_UNTIL"; exit 1; }
+echo "  [PASS] 防震荡熔断 (Flapping Circuit Breaker) 测试通过"
+
+# 10.5 verify 验真测试 (ok 与 degraded 放行)
+echo "running" > "${DOCKER_STATE_FILE}"
+MOCK_SC_MODE="ok"
+ops_service_verify demo --skip-preflight --no-alert --mode full >/dev/null
+MOCK_SC_MODE="degraded"
+OPS_CONF["STARTUP_ALLOW_DEGRADED"]="true"
+ops_service_verify demo --skip-preflight --no-alert --mode full >/dev/null
+echo "  [PASS] ops health verify (ok & degraded 放行) 测试通过"
+
+# 10.6 三层 CLI 大盘输出验证
+cli_out=$(ops_service_health_cli status)
+echo "${cli_out}" | grep -q "demo" && echo "${cli_out}" | grep -q "DEGRADED" || {
+    echo "  [FAIL] 三层大盘输出缺少关键字段: ${cli_out}"; exit 1
+}
+echo "  [PASS] 三层服务健康大盘渲染测试通过"
+
+# 10.7 审计回归测试: 数据库默认端口、401 立即失败、注销清理幽灵告警
+[[ "$(_ops_service_extract_db_host_port "postgresql://u:p@127.0.0.1/mydb")" == "127.0.0.1:5432" ]] || {
+    echo "  [FAIL] postgresql 默认端口 5432 解析错误"; exit 1
+}
+[[ "$(_ops_service_extract_db_host_port "redis://127.0.0.1/0")" == "127.0.0.1:6379" ]] || {
+    echo "  [FAIL] redis 默认端口 6379 解析错误"; exit 1
+}
+
+# HTTP 401 应立即失败不睡 20s
+MOCK_SC_MODE="auth_fail"
+curl() {
+    local out_file="" url=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o) out_file="$2"; shift 2 ;;
+            http://*|https://*) url="$1"; shift ;;
+            *) shift ;;
+        esac
+    done
+    if [[ "${url}" == *"/internal/self-check"* ]]; then
+        [[ -n "${out_file}" ]] && printf '{"error":"unauthorized"}' > "${out_file}"
+        printf "401\t0.004"
+    else
+        [[ -n "${out_file}" ]] && printf '{"status":"ok"}' > "${out_file}"
+        printf "200\t0.004"
+    fi
+}
+t0=$(date +%s)
+OPS_CONF["STARTUP_SELF_CHECK_RETRIES"]="3"
+OPS_CONF["STARTUP_RETRY_INTERVAL_SEC"]="10"
+if ops_service_verify demo --skip-preflight --no-alert --mode full >/dev/null 2>&1; then
+    echo "  [FAIL] HTTP 401 verify 应失败"; exit 1
+fi
+t1=$(date +%s)
+[[ $(( t1 - t0 )) -lt 3 ]] || { echo "  [FAIL] HTTP 401 不应等待重试睡眠"; exit 1; }
+
+# 注销存在 FIRING 告警的实例后，overall status 应清除幽灵告警
+OPS_SERVICE_STATE["SERVICE_HEALTH_CHECKS"]=""
+OPS_CONF["SERVICE_HEALTH_CHECKS"]=""
+ops_registry_unregister demo >/dev/null
+# 同时清理旧版测试留下的 COOLDOWN/SUSPECTED 之外，确保 R_INST_demo_* 已被清除
+_ops_service_load_state
+for sk in "${!OPS_SERVICE_STATE[@]}"; do
+    if [[ "${sk}" == *INST_demo* ]]; then
+        echo "  [FAIL] unregister 后仍残留状态键: ${sk}"; exit 1
+    fi
+done
+echo "  [PASS] 审计回归测试 (DB默认端口/401快速失败/注销状态清理) 全部通过"
+
 echo "=== [TEST] lib/service_health.sh 所有测试通过! ==="

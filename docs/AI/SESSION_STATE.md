@@ -1,14 +1,21 @@
 # Ops-Monitor AI 会话状态记录 (SESSION_STATE)
 
 ## 1. 当前基本信息
-- **当前 Goal**: 完成 Ops-Monitor 原生 POSIX/Bash 轻量级监控与运维套件全套核心代码、打包工具链、多节点管理与 Docker 容器实时资源监控。
-- **当前 Task**: [TASK-013](tasks/TASK-013.md) - Docker 容器资源实时监控与展示 (ops docker)
-- **当前状态**: `DONE` (全量 13 个任务全部交付并验证通过，测试通过率 100%)
+- **当前 Goal**: 完成 Ops-Monitor 原生 POSIX/Bash 轻量级监控与运维套件全套核心代码、打包工具链、多节点管理、Docker 容器实时资源监控及统一三层服务健康自检升级。
+- **当前 Task**: [TASK-018](tasks/TASK-018.md) - 自动化测试、打包兼容与文档收尾
+- **当前状态**: `DONE` (全量 18 个任务全部交付并验证通过，15 个测试套件通过率 100%)
 
 ---
 
 ## 2. 本次已完成内容
-1. **TASK-013: Docker 容器实时资源监控 (ops docker)**:
+1. **TASK-014 ~ TASK-018: Docker 部署服务三层健康检查与 API 规范统一 (参考 Guardian)**:
+   - 新增统一自检协议规范文档 [docs/API_SPEC.md](file:///ssd0/git/Ops-Monitor/docs/API_SPEC.md)（对齐 `GET /health` 与 `GET /internal/self-check` v1.0 契约）。
+   - 实现纯 AWK 零依赖协议解析引擎 [lib/self_check.sh](file:///ssd0/git/Ops-Monitor/lib/self_check.sh)（JSON 状态机解析、安全 `.env` 解析、凭据脱敏、三层探针封装）。
+   - 实现服务实例注册中心 [lib/service_registry.sh](file:///ssd0/git/Ops-Monitor/lib/service_registry.sh)（支持 `--dir`/`--env` 自动提取、冲突校验、`0600` 隔离与零明文密钥落盘），并扩展 [lib/config_mgr.sh](file:///ssd0/git/Ops-Monitor/lib/config_mgr.sh) 与 [config/ops.conf.default](file:///ssd0/git/Ops-Monitor/config/ops.conf.default)。
+   - 升级三层健康探测与自愈引擎 [lib/service_health.sh](file:///ssd0/git/Ops-Monitor/lib/service_health.sh) 及多通道适配器 [lib/webhook.sh](file:///ssd0/git/Ops-Monitor/lib/webhook.sh)（根因抑制、分级退避冷却、防震荡熔断、`verify` 发布验真、`silence` 维护静默及旧配置向后兼容）。
+   - 升级 [lib/docker.sh](file:///ssd0/git/Ops-Monitor/lib/docker.sh)、[ops.sh](file:///ssd0/git/Ops-Monitor/ops.sh) 与 [lib/node_mgr.sh](file:///ssd0/git/Ops-Monitor/lib/node_mgr.sh)，支持容器 `HEALTH`/`RST`/`API/SC` 联动展示与远程 `ops node health` 透传。
+   - 新增 [tests/test_self_check.sh](file:///ssd0/git/Ops-Monitor/tests/test_self_check.sh) 与 [tests/test_service_registry.sh](file:///ssd0/git/Ops-Monitor/tests/test_service_registry.sh)，扩展 [tests/test_service_health.sh](file:///ssd0/git/Ops-Monitor/tests/test_service_health.sh) 与 [tests/test_docker.sh](file:///ssd0/git/Ops-Monitor/tests/test_docker.sh)，全量 15 个测试套件 100% PASS。
+2. **TASK-013: Docker 容器实时资源监控 (ops docker)**:
    - 实现 [lib/docker.sh](file:///home/sean/git/Ops-Monitor/lib/docker.sh)，支持容器实时资源占用探测（CPU %、内存占用/上限、内存 %、网络 I/O、磁盘 I/O、PIDs、状态、镜像）。
    - 实现未安装 Docker 优雅降级与未运行/权限异常友好诊断提示。
    - 实现快照卡片表格与 Live 动态无闪烁原位刷新看板（`ops docker -w` / `ops docker --live`）。

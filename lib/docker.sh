@@ -10,6 +10,10 @@ _DOCKER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_DOCKER_LIB_DIR}/common.sh"
 # shellcheck source=render.sh
 source "${_DOCKER_LIB_DIR}/render.sh"
+# shellcheck source=self_check.sh
+source "${_DOCKER_LIB_DIR}/self_check.sh"
+# shellcheck source=service_registry.sh
+source "${_DOCKER_LIB_DIR}/service_registry.sh"
 unset _DOCKER_LIB_DIR
 
 # ------------------------------------------------------------------------------
@@ -127,9 +131,12 @@ ops_docker_show_overview() {
     local running_containers=0
     local stopped_containers=0
 
-    # 关联数组映射状态
     local -A container_status_map
     local -A container_image_map
+    local -A container_health_map
+    local -A container_restart_map
+    local -A container_oom_map
+    local -a all_cnames=()
 
     if [[ -n "${ps_data}" ]]; then
         while IFS=$'\t' read -r cid cname cstatus cimage || [[ -n "${cid}" ]]; do
@@ -144,7 +151,43 @@ ops_docker_show_overview() {
             container_status_map["${cid}"]="${cstatus}"
             container_image_map["${cname}"]="${cimage}"
             container_image_map["${cid}"]="${cimage}"
+            container_health_map["${cname}"]="-"
+            container_restart_map["${cname}"]="0"
+            container_oom_map["${cname}"]="false"
+            all_cnames+=("${cname}")
         done <<< "${ps_data}"
+    fi
+
+    # 单次批量 inspect 所有容器，避免 Live TUI 刷新时产生 N+1 子进程开销
+    if [[ ${#all_cnames[@]} -gt 0 ]]; then
+        local batch_insp=""
+        # shellcheck disable=SC2086
+        batch_insp=$(${d_cmd} inspect --format '{{.Name}}|{{.State.Running}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.OOMKilled}}|{{.RestartCount}}' "${all_cnames[@]}" 2>/dev/null || true)
+        if [[ -n "${batch_insp}" ]]; then
+            while IFS='|' read -r b_name b_run b_st b_health b_oom b_rst || [[ -n "${b_name}" ]]; do
+                [[ -z "${b_name}" || -z "${b_st}" ]] && continue
+                b_name="${b_name#/}"
+                container_health_map["${b_name}"]="${b_health:-none}"
+                container_restart_map["${b_name}"]="${b_rst:-0}"
+                container_oom_map["${b_name}"]="${b_oom:-false}"
+            done <<< "${batch_insp}"
+        fi
+    fi
+
+    # 读取服务健康状态缓存 (支持独立 source lib/docker.sh 与主入口联动)
+    if declare -f _ops_service_load_state >/dev/null 2>&1; then
+        _ops_service_load_state
+    else
+        declare -g -A OPS_SERVICE_STATE 2>/dev/null || true
+        local sf="${OPS_SERVICE_STATE_FILE:-${OPS_STATE_DATA_DIR}/service_health.state}"
+        if [[ -f "${sf}" ]]; then
+            while IFS= read -r sline || [[ -n "${sline}" ]]; do
+                [[ -z "${sline}" || "${sline}" =~ ^# ]] && continue
+                if [[ "${sline}" =~ ^([A-Za-z0-9_]+)=(.*)$ ]]; then
+                    OPS_SERVICE_STATE["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+                fi
+            done < "${sf}"
+        fi
     fi
 
     # 获取实时资源统计
@@ -204,25 +247,63 @@ ${COLOR_BOLD}--- 容器实时资源占用明细 ---${COLOR_RESET}
 EOF
 
     # 打印对齐表头
-    printf "%s%-22s %-14s %-12s %-22s %-12s %-17s %-17s %-6s%s\n" \
-        "${COLOR_BOLD}" "CONTAINER (NAME)" "STATUS" "CPU %" "MEM USAGE / LIMIT" "MEM %" "NET I/O" "BLOCK I/O" "PIDS" "${COLOR_RESET}"
-    echo -e "${COLOR_DIM}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────${COLOR_RESET}"
+    printf "%s%-20s %-12s %-10s %-5s %-12s %-20s %-12s %-15s %-15s %-12s%s\n" \
+        "${COLOR_BOLD}" "CONTAINER (NAME)" "STATUS" "HEALTH" "RST" "CPU %" "MEM USAGE / LIMIT" "MEM %" "NET I/O" "BLOCK I/O" "API/SC" "${COLOR_RESET}"
+    echo -e "${COLOR_DIM}─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────${COLOR_RESET}"
 
     if [[ -n "${stats_data}" ]]; then
         while IFS=$'\t' read -r cid cname cpu_perc mem_usage mem_perc net_io block_io pids || [[ -n "${cid}" ]]; do
             [[ -z "${cid}" ]] && continue
 
-            # 截取容器名称（若超过 20 字符）
+            # 截取容器名称（若超过 19 字符）
             local disp_name="${cname}"
-            if [[ ${#disp_name} -gt 21 ]]; then
-                disp_name="${disp_name:0:18}..."
+            if [[ ${#disp_name} -gt 19 ]]; then
+                disp_name="${disp_name:0:16}..."
             fi
 
             # 状态提取与格式化
             local raw_status="${container_status_map[${cname}]:-${container_status_map[${cid}]:-Up}}"
             local disp_status="${raw_status}"
-            if [[ ${#disp_status} -gt 13 ]]; then
-                disp_status="${disp_status:0:12}…"
+            if [[ ${#disp_status} -gt 11 ]]; then
+                disp_status="${disp_status:0:10}…"
+            fi
+
+            local raw_health="${container_health_map[${cname}]:--}"
+            local disp_health="${raw_health}"
+            [[ "${disp_health}" == "none" || -z "${disp_health}" ]] && disp_health="-"
+            if [[ ${#disp_health} -gt 9 ]]; then
+                disp_health="${disp_health:0:9}"
+            fi
+
+            local raw_rst="${container_restart_map[${cname}]:-0}"
+            local raw_oom="${container_oom_map[${cname}]:-false}"
+            local disp_rst="${raw_rst}"
+            [[ "${raw_oom}" == "true" ]] && disp_rst="${raw_rst}!"
+
+            # 关联已注册服务 API/Self-Check 状态
+            local disp_api="-"
+            local reg_conf=""
+            reg_conf=$(ops_registry_find_by_container "${cname}" 2>/dev/null || true)
+            if [[ -n "${reg_conf}" ]]; then
+                local reg_iid reg_ikey cached_h cached_sc
+                reg_iid=$(ops_registry_get_var "${reg_conf}" "INSTANCE_ID" "")
+                reg_ikey="INST_$(printf '%s' "${reg_iid}" | tr -cd 'A-Za-z0-9_')"
+                cached_h="${OPS_SERVICE_STATE[${reg_ikey}_HEALTH]:-}"
+                cached_sc="${OPS_SERVICE_STATE[${reg_ikey}_SC_OVERALL]:-}"
+                if [[ -n "${cached_h}" ]]; then
+                    local ch_ok="${cached_h%%|*}"
+                    local h_tag="fail"
+                    [[ "${ch_ok}" == "1" ]] && h_tag="ok"
+                    local sc_tag="${cached_sc:-n/a}"
+                    [[ "${sc_tag}" == "degraded" ]] && sc_tag="deg"
+                    [[ "${sc_tag}" == "skipped" ]] && sc_tag="skip"
+                    disp_api="${h_tag}/${sc_tag}"
+                else
+                    disp_api="reg"
+                fi
+                if [[ ${#disp_api} -gt 11 ]]; then
+                    disp_api="${disp_api:0:11}"
+                fi
             fi
 
             # CPU 数值与颜色
@@ -261,36 +342,38 @@ EOF
 
             # 格式化内存占用
             local disp_mem_usage="${mem_usage}"
-            if [[ ${#disp_mem_usage} -gt 21 ]]; then
-                disp_mem_usage="${disp_mem_usage:0:20}…"
+            if [[ ${#disp_mem_usage} -gt 19 ]]; then
+                disp_mem_usage="${disp_mem_usage:0:18}…"
             fi
 
             # 格式化网络 I/O
             local disp_net_io="${net_io}"
-            if [[ ${#disp_net_io} -gt 16 ]]; then
-                disp_net_io="${disp_net_io:0:15}…"
+            if [[ ${#disp_net_io} -gt 14 ]]; then
+                disp_net_io="${disp_net_io:0:13}…"
             fi
 
             # 格式化磁盘 I/O
             local disp_blk_io="${block_io}"
-            if [[ ${#disp_blk_io} -gt 16 ]]; then
-                disp_blk_io="${disp_blk_io:0:15}…"
+            if [[ ${#disp_blk_io} -gt 14 ]]; then
+                disp_blk_io="${disp_blk_io:0:13}…"
             fi
 
-            printf "%-22s %-14s %s%6.2f%% [%s]%s %-22s %s%6.2f%% [%s]%s %-17s %-17s %-6s\n" \
+            printf "%-20s %-12s %-10s %-5s %s%6.2f%% [%s]%s %-20s %s%6.2f%% [%s]%s %-15s %-15s %-12s\n" \
                 "${disp_name}" \
                 "${disp_status}" \
+                "${disp_health}" \
+                "${disp_rst}" \
                 "${cpu_col}" "${cpu_val:-0.00}" "${cpu_bar}" "${COLOR_RESET}" \
                 "${disp_mem_usage}" \
                 "${mem_col}" "${mem_val:-0.00}" "${mem_bar}" "${COLOR_RESET}" \
                 "${disp_net_io}" \
                 "${disp_blk_io}" \
-                "${pids:-0}"
+                "${disp_api}"
         done <<< "${stats_data}"
     fi
 
     echo -e "${COLOR_BOLD}================================================================================${COLOR_RESET}"
-    echo -e "  ${COLOR_DIM}提示: 运行 'ops docker -w' 进入动态实时刷新看板  |  运行 'ops status' 查看系统健康${COLOR_RESET}"
+    echo -e "  ${COLOR_DIM}提示: 运行 'ops docker -w' 进入动态实时刷新看板  |  运行 'ops health' 查看三层服务自检详情${COLOR_RESET}"
 }
 
 # ------------------------------------------------------------------------------

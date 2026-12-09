@@ -65,6 +65,11 @@ elif [[ "$1" == "stats" ]]; then
     echo -e "c101\tweb-frontend\t1.50%\t45.2MiB / 2GiB\t2.21%\t120kB / 85kB\t12MB / 4MB\t8"
     echo -e "c102\tapi-backend\t12.80%\t280.5MiB / 2GiB\t13.70%\t2.4MB / 1.8MB\t45MB / 18MB\t24"
     echo -e "c103\tdb-postgres\t4.20%\t512.0MiB / 4GiB\t12.50%\t850kB / 3.2MB\t120MB / 80MB\t16"
+elif [[ "$1" == "inspect" ]]; then
+    echo "/web-frontend|true|running|none|false|0"
+    echo "/api-backend|true|running|healthy|true|2"
+    echo "/db-postgres|true|running|none|false|0"
+    echo "/old-worker|false|exited|none|false|0"
 fi
 EOF
 chmod +x "${MOCK_DOCKER_BIN}"
@@ -73,6 +78,8 @@ output_stats=$(OPS_DOCKER_CMD="${MOCK_DOCKER_BIN}" ops_docker_show_overview)
 if echo "${output_stats}" | grep -q "web-frontend" && \
    echo "${output_stats}" | grep -q "api-backend" && \
    echo "${output_stats}" | grep -q "db-postgres" && \
+   echo "${output_stats}" | grep -q "healthy" && \
+   echo "${output_stats}" | grep -q "2!" && \
    echo "${output_stats}" | grep -q "Docker CPU 总计: 18.50%" && \
    echo "${output_stats}" | grep -q "3 运行中 / 1 已停止 / 共 4 个容器"; then
     echo "  [PASS] Mock 容器数据与统计汇总指标计算正确"

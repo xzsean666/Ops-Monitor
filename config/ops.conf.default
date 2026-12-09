@@ -37,3 +37,29 @@ SERVICE_HEALTH_TIMEOUT_SECONDS=5         # 默认 HTTP 探活请求超时 (秒)
 # --- 容器资源与内存告警 (防 V8 堆内存 OOM 盲区) ---
 ALERT_CONTAINER_MEM_THRESHOLD=80          # 容器内存使用率告警阈值 (%)
 
+# --- 三层深度自检、根因抑制与防震荡自愈 (Guardian API Spec v1.0) ---
+SELF_CHECK_INTERVAL_SEC=60                # /internal/self-check 深度自检轮询周期 (秒)
+PROBE_HTTP_TIMEOUT_SEC=5                  # HTTP 探针超时 (秒)
+CONTAINER_UNHEALTHY_PENDING=2             # 容器异常连续确认次数
+SELF_CHECK_ERROR_PENDING=2                # 自检 error 连续确认次数
+SELF_CHECK_DEGRADED_PENDING=3             # 自检 degraded 连续确认次数
+RESOLVE_STABLE_COUNT=3                    # 故障恢复连续稳定确认次数
+ALERT_REPEAT_BACKOFF_SEC="600,1800,3600,7200" # 阶梯防刷屏冷却 (秒)
+ALERT_ESCALATE_BYPASS_COOLDOWN="true"     # WARNING 升级 CRITICAL 时突破冷却立即告警
+ENABLE_INHIBITION="true"                  # 根因抑制 (Docker/容器挂断抑制衍生接口告警)
+SEND_RESOLVED_ALERTS="true"               # 恢复时发送恢复通知
+AUTO_RESTART_MAX_ATTEMPTS=3               # 单次故障最大自动重启次数
+AUTO_RESTART_BACKOFF_SEC="10,20,40"       # 自动重启退避间隔 (秒)
+FLAP_WINDOW_SEC=900                       # 震荡熔断统计窗口 (秒)
+FLAP_MAX_RESTARTS=3                       # 窗口内达到重启上限触发熔断
+FLAP_COOLDOWN_SEC=1800                    # 熔断冷却时长 (秒)
+STARTUP_ALLOW_DEGRADED="true"             # verify 验真时允许非关键依赖降级放行并预警
+STARTUP_HEALTH_WAIT_SEC=60                # verify 等待 /health 就绪超时 (秒)
+STARTUP_SELF_CHECK_RETRIES=3              # verify 深度自检重试次数
+STARTUP_RETRY_INTERVAL_SEC=10             # verify 重试间隔 (秒)
+PREFLIGHT_MIN_FREE_DISK_MB=1024           # verify 前置检查最小磁盘空间 (MB)
+PREFLIGHT_LOCAL_DB_WAIT_SEC=45            # verify 等待本机数据库端口就绪超时 (秒)
+DOCKER_SERVICE_LABEL=""                   # 可选: 自动发现未注册孤儿容器的 Docker Label
+ORPHAN_CONTAINER_ALERT="true"             # 发现未注册同标签容器时告警
+
+
