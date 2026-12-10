@@ -199,8 +199,8 @@ ops_lock_acquire() {
         mkdir -p "${lock_dir}" 2>/dev/null || true
     fi
 
-    # 打开 fd 200
-    exec 200>"${OPS_LOCK_FILE}" 2>/dev/null || {
+    # 打开 fd 200 (用复合块隔离 2>/dev/null，防止永久重定向全局 stderr)
+    { exec 200>"${OPS_LOCK_FILE}"; } 2>/dev/null || {
         ops_log_err "无法打开锁文件: ${OPS_LOCK_FILE}"
         return "${OPS_EXIT_LOCK_ERR}"
     }
@@ -221,7 +221,7 @@ ops_lock_acquire() {
 
 ops_lock_release() {
     flock -u 200 2>/dev/null || true
-    exec 200>&- 2>/dev/null || true
+    { exec 200>&-; } 2>/dev/null || true
     return 0
 }
 
@@ -243,15 +243,15 @@ ops_state_lock_acquire() {
         mkdir -p "${lock_dir}" 2>/dev/null || true
     fi
 
-    exec 201>"${lock_file}" 2>/dev/null || return 1
+    { exec 201>"${lock_file}"; } 2>/dev/null || return 1
     if [[ "${timeout}" -gt 0 ]]; then
         if ! flock -w "${timeout}" 201 2>/dev/null; then
-            exec 201>&- 2>/dev/null || true
+            { exec 201>&-; } 2>/dev/null || true
             return 1
         fi
     else
         if ! flock -n 201 2>/dev/null; then
-            exec 201>&- 2>/dev/null || true
+            { exec 201>&-; } 2>/dev/null || true
             return 1
         fi
     fi
@@ -266,6 +266,6 @@ ops_state_lock_release() {
     fi
     _OPS_STATE_LOCK_DEPTH=0
     flock -u 201 2>/dev/null || true
-    exec 201>&- 2>/dev/null || true
+    { exec 201>&-; } 2>/dev/null || true
     return 0
 }

@@ -47,7 +47,8 @@ _ops_get_host_ip() {
         final_ip="${private_ip}"
     fi
 
-    echo -n "${final_ip}" > "${cache_file}" 2>/dev/null || true
+    mkdir -p "$(dirname "${cache_file}")" 2>/dev/null || true
+    { echo -n "${final_ip}" > "${cache_file}"; } 2>/dev/null || true
     echo "${final_ip}"
 }
 
