@@ -144,9 +144,10 @@ _ops_read_net_bytes() {
     awk '
     BEGIN { rx_total = 0; tx_total = 0; }
     NR > 2 {
-        # 处理可能的冒号粘连情况，如 "eth0:12345" 或 "eth0: 12345"
-        sub(/:/, " ", $1);
-        if ($1 ~ /^lo$/ || $1 ~ /^lo[0-9]*$/) next; # 忽略本地回环
+        # 处理可能的冒号粘连情况，如 "eth0:12345" 或 "eth0: 12345" (修改 $0 以触发重新分列)
+        sub(/:/, " ", $0);
+        # 忽略本地回环及 Docker 虚拟网桥/veth 接口，避免容器流量重复计数
+        if ($1 ~ /^(lo[0-9]*|docker[0-9]*|br-[A-Za-z0-9]+|veth[A-Za-z0-9_-]*)$/) next;
         
         # 网卡名后第一个数字为 rx_bytes，第 9 个数字为 tx_bytes
         rx = $2;

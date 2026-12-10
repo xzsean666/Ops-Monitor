@@ -113,12 +113,27 @@ ops docker
 # ops docker -w
 ```
 
-### 4.3 业务服务探活与自愈状态
+### 4.3 三层服务健康探活、发布验真与自愈 (`ops health`)
 ```bash
-# [推荐] 实时探测所有在 ops.conf 中配置的 HTTP 服务健康状态
+# [推荐] 实时探测并展示三层健康大盘 (Docker 容器 + /health + /internal/self-check)
 ops health
 # (快捷别名: ops service)
+
+# 注册容器化后端服务实例 (自动解析 .env 中的 PORT / CONTAINER_NAME / INTERNAL_HEALTH_TOKEN)
+ops health register --id prod --dir /app/my-project --env .env
+
+# 上线/重启后执行前置检查 + /health + /internal/self-check?mode=full 验真
+ops health verify prod
+
+# 维护期间设置/解除静默 (屏蔽告警与自动重启，避免误重启)
+ops health silence prod 300
+ops health silence prod off
+
+# 查看已注册实例与容器最新日志
+ops health list
+ops health logs prod 50
 ```
+> 完整接入契约详见 [API_SPEC.md](API_SPEC.md)。
 
 ### 4.4 告警中心与阈值管理
 ```bash

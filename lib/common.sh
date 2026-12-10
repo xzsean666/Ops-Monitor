@@ -224,3 +224,48 @@ ops_lock_release() {
     exec 200>&- 2>/dev/null || true
     return 0
 }
+
+# 状态文件排他锁 (fd 201，可重入，避免与数据写入锁 fd 200 冲突)
+_OPS_STATE_LOCK_DEPTH=0
+
+ops_state_lock_acquire() {
+    local lock_file="${1:-${OPS_STATE_DATA_DIR}/.ops_state.lock}"
+    local timeout="${2:-3}"
+
+    if [[ "${_OPS_STATE_LOCK_DEPTH:-0}" -gt 0 ]]; then
+        _OPS_STATE_LOCK_DEPTH=$(( _OPS_STATE_LOCK_DEPTH + 1 ))
+        return 0
+    fi
+
+    local lock_dir
+    lock_dir="$(dirname "${lock_file}")"
+    if [[ ! -d "${lock_dir}" ]]; then
+        mkdir -p "${lock_dir}" 2>/dev/null || true
+    fi
+
+    exec 201>"${lock_file}" 2>/dev/null || return 1
+    if [[ "${timeout}" -gt 0 ]]; then
+        if ! flock -w "${timeout}" 201 2>/dev/null; then
+            exec 201>&- 2>/dev/null || true
+            return 1
+        fi
+    else
+        if ! flock -n 201 2>/dev/null; then
+            exec 201>&- 2>/dev/null || true
+            return 1
+        fi
+    fi
+    _OPS_STATE_LOCK_DEPTH=1
+    return 0
+}
+
+ops_state_lock_release() {
+    if [[ "${_OPS_STATE_LOCK_DEPTH:-0}" -gt 1 ]]; then
+        _OPS_STATE_LOCK_DEPTH=$(( _OPS_STATE_LOCK_DEPTH - 1 ))
+        return 0
+    fi
+    _OPS_STATE_LOCK_DEPTH=0
+    flock -u 201 2>/dev/null || true
+    exec 201>&- 2>/dev/null || true
+    return 0
+}

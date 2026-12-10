@@ -13,8 +13,7 @@ source "${_RENDER_LIB_DIR}/config_mgr.sh"
 source "${_RENDER_LIB_DIR}/storage.sh"
 unset _RENDER_LIB_DIR
 
-# Sparkline 阶梯字符字典 (8 阶)
-SPARK_CHARS=(" " " " "▂" "▃" "▄" "▅" "▆" "▇" "█")
+# Sparkline 阶梯字符字典参考 (8 阶: "  ▂ ▃ ▄ ▅ ▆ ▇ █")
 
 # ------------------------------------------------------------------------------
 # 1. 进度条渲染器
@@ -366,8 +365,8 @@ ops_render_status_card() {
         raw_metrics=$(ops_collect_metrics 0.5)
     fi
 
-    local ts cpu mem disk rx tx
-    IFS=$'\t' read -r ts cpu mem disk rx tx <<< "${raw_metrics}"
+    local _ cpu mem disk rx tx
+    IFS=$'\t' read -r _ cpu mem disk rx tx <<< "${raw_metrics}"
 
     local host
     host=$(_ops_get_hostname)

@@ -113,8 +113,13 @@ ops_registry_print_register_usage() {
 EOF
 }
 
+ops_registry_is_valid_id() {
+    local id="${1:-}"
+    [[ -n "${id}" && "${id}" =~ ^[a-zA-Z0-9._-]+$ ]]
+}
+
 ops_registry_register() {
-    local instance_id="" work_dir="" env_file="" container_name=""
+    local instance_id="" work_dir="" env_file="" env_explicit=0 container_name=""
     local service_name="backend" host_port="" health_url="" self_check_url=""
     local auto_restart="true" restart_mode="auto" alert_prefix=""
 
@@ -122,7 +127,7 @@ ops_registry_register() {
         case "$1" in
             --id) instance_id="${2:-}"; shift 2 ;;
             --dir) work_dir="${2:-}"; shift 2 ;;
-            --env) env_file="${2:-}"; shift 2 ;;
+            --env) env_file="${2:-}"; env_explicit=1; shift 2 ;;
             --container) container_name="${2:-}"; shift 2 ;;
             --service) service_name="${2:-}"; shift 2 ;;
             --port) host_port="${2:-}"; shift 2 ;;
@@ -162,7 +167,9 @@ ops_registry_register() {
             return 1
         fi
         work_dir="$(cd "${work_dir}" && pwd)"
-        [[ -z "${env_file}" ]] && env_file=".env"
+        if [[ "${env_explicit}" -eq 0 && -f "${work_dir}/.env" ]]; then
+            env_file=".env"
+        fi
     fi
 
     local abs_env=""
@@ -286,6 +293,10 @@ ops_registry_unregister() {
     local instance_id="${1:-}"
     if [[ -z "${instance_id}" ]]; then
         ops_log_err "用法: ops health unregister <实例ID>"
+        return 1
+    fi
+    if ! ops_registry_is_valid_id "${instance_id}"; then
+        ops_log_err "INSTANCE_ID 非法: ${instance_id}"
         return 1
     fi
 

@@ -163,9 +163,9 @@ ops_node_add() {
 
     _ops_node_ensure_file
 
-    # 移除旧的同名记录
+    # 移除旧的同名记录 (精确匹配首列，避免名称中 '.' 被当作正则通配符)
     local tmp_file="${OPS_NODES_FILE}.tmp.$$"
-    grep -v "^${name}|" "${OPS_NODES_FILE}" 2>/dev/null > "${tmp_file}" || true
+    awk -F'|' -v n="${name}" '$1 != n' "${OPS_NODES_FILE}" 2>/dev/null > "${tmp_file}" || true
     echo "${name}|${target}|${ssh_opts}|" >> "${tmp_file}"
     mv -f "${tmp_file}" "${OPS_NODES_FILE}"
     ops_secure_file "${OPS_NODES_FILE}"
@@ -209,14 +209,12 @@ ops_node_list() {
     printf "%-4s %-16s %-26s %-26s %-8b\n" "[0]" "local (本机)" "127.0.0.1" "-" "${local_tag}"
 
     local idx=1
-    local found=0
-    while IFS='|' read -r name target opts desc || [[ -n "${name}" ]]; do
+    while IFS='|' read -r name target opts _ || [[ -n "${name}" ]]; do
         [[ -z "${name}" || "${name}" =~ ^# ]] && continue
         local cur_tag=""
         [[ "${name}" == "${active}" ]] && cur_tag="${COLOR_GREEN}[当前活跃]${COLOR_RESET}"
         printf "%-4s %-16s %-26s %-26s %-8b\n" "[${idx}]" "${name}" "${target}" "${opts:--}" "${cur_tag}"
         idx=$(( idx + 1 ))
-        found=1
     done < "${OPS_NODES_FILE}"
     echo "--------------------------------------------------------------------------------"
     echo -e "👉 快速切换服务器: ${COLOR_YELLOW}ops switch${COLOR_RESET}  |  设置默认服务器: ${COLOR_YELLOW}ops use <名称>${COLOR_RESET}\n"
@@ -252,7 +250,7 @@ ops_node_remove() {
 
     _ops_node_ensure_file
     local tmp_file="${OPS_NODES_FILE}.tmp.$$"
-    grep -v "^${name}|" "${OPS_NODES_FILE}" 2>/dev/null > "${tmp_file}" || true
+    awk -F'|' -v n="${name}" '$1 != n' "${OPS_NODES_FILE}" 2>/dev/null > "${tmp_file}" || true
     mv -f "${tmp_file}" "${OPS_NODES_FILE}"
     ops_secure_file "${OPS_NODES_FILE}"
 
@@ -459,10 +457,15 @@ ops_node_docker() {
     local ssh_tty=""
     [[ "${is_live}" -eq 1 ]] && ssh_tty="-t"
 
+    local quoted_args=""
+    if [[ $# -gt 0 ]]; then
+        printf -v quoted_args '%q ' "$@"
+    fi
+
     # shellcheck disable=SC2086
     ssh ${ssh_tty} ${opts} "${target}" "
         if command -v ops >/dev/null 2>&1; then
-            ops docker $*
+            ops docker ${quoted_args}
         elif command -v docker >/dev/null 2>&1 || (command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1); then
             echo '┌────────────────────────────────────────────────────────────────────────┐'
             echo '│  [远程探测] 主机: \$(hostname) (Docker 实时资源快照)                   │'
@@ -544,8 +547,13 @@ ops_node_history() {
     target="${node_info%%|*}"
     opts="${node_info#*|}"
 
+    local quoted_args=""
+    if [[ $# -gt 0 ]]; then
+        printf -v quoted_args '%q ' "$@"
+    fi
+
     # shellcheck disable=SC2086
-    ssh -t ${opts} "${target}" "ops history $*"
+    ssh -t ${opts} "${target}" "ops history ${quoted_args}"
 }
 
 # ------------------------------------------------------------------------------
@@ -566,14 +574,15 @@ ops_node_deploy() {
     ops_log_info "正在向远程节点 ${COLOR_CYAN}${name}${COLOR_RESET} (${target}) 部署 Ops-Monitor..."
 
     # 优先传输本地构建的 deb 包或运行源码 install.sh
-    local local_deb="${OPS_BASE_DIR}/dist/ops-monitor_1.0.0_all.deb"
+    local local_deb="${OPS_BASE_DIR}/dist/ops-monitor_${OPS_VERSION:-1.0.0}_all.deb"
     if [[ -f "${local_deb}" ]]; then
         ops_log_info "通过 SSH 数据流分发本地 deb 安装包..."
         # shellcheck disable=SC2086
         if cat "${local_deb}" | ssh ${opts} "${target}" "
-            cat > /tmp/ops-monitor.deb &&
-            (sudo dpkg -i --force-confold /tmp/ops-monitor.deb 2>/dev/null || sudo apt-get install -f -y /tmp/ops-monitor.deb) &&
-            rm -f /tmp/ops-monitor.deb &&
+            tmp_deb=\$(mktemp /tmp/ops-monitor.XXXXXX.deb) &&
+            trap 'rm -f \"\$tmp_deb\"' EXIT &&
+            cat > \"\$tmp_deb\" &&
+            (sudo dpkg -i --force-confold \"\$tmp_deb\" 2>/dev/null || sudo apt-get install -f -y \"\$tmp_deb\") &&
             echo '安装成功！'
         "; then
             ops_log_info "远程节点 ${name} 部署成功！"
@@ -644,16 +653,17 @@ ops_node_import_ssh() {
     local cur_host="" cur_hostname="" cur_user="" cur_port="" cur_key=""
 
     _save_parsed_host() {
-        if [[ -n "${cur_host}" && "${cur_host}" != "*" ]]; then
-            local host_target="${cur_hostname:-${cur_host}}"
+        if [[ -n "${cur_host}" && "${cur_host}" != *"*"* && "${cur_host}" != *"?"* ]]; then
+            local alias_name="${cur_host%% *}"
+            local host_target="${cur_hostname:-${alias_name}}"
             [[ -n "${cur_user}" ]] && host_target="${cur_user}@${host_target}"
             
             local opts=""
             [[ -n "${cur_port}" ]] && opts+="-p ${cur_port} "
             [[ -n "${cur_key}" ]] && opts+="-i ${cur_key} "
             
-            ops_node_add "${cur_host}" "${host_target} ${opts}" --no-deploy >/dev/null 2>&1
-            echo -e "  ✔ 导入节点: ${COLOR_CYAN}${cur_host}${COLOR_RESET} (${host_target})"
+            ops_node_add "${alias_name}" "${host_target} ${opts}" --no-deploy >/dev/null 2>&1
+            echo -e "  ✔ 导入节点: ${COLOR_CYAN}${alias_name}${COLOR_RESET} (${host_target})"
             count=$(( count + 1 ))
         fi
     }
@@ -703,7 +713,7 @@ ops_node_update_all() {
 
     local node_names=()
     local node_targets=()
-    while IFS='|' read -r name target opts desc || [[ -n "${name}" ]]; do
+    while IFS='|' read -r name target _ _ || [[ -n "${name}" ]]; do
         [[ -z "${name}" || "${name}" =~ ^# ]] && continue
         node_names+=("${name}")
         node_targets+=("${target}")
@@ -786,7 +796,7 @@ ops_node_switch() {
     local node_names=("local")
     local node_targets=("127.0.0.1 (本机)")
     
-    while IFS='|' read -r name target opts desc || [[ -n "${name}" ]]; do
+    while IFS='|' read -r name target _ _ || [[ -n "${name}" ]]; do
         [[ -z "${name}" || "${name}" =~ ^# ]] && continue
         node_names+=("${name}")
         node_targets+=("${target}")

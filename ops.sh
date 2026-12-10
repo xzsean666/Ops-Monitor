@@ -153,16 +153,14 @@ ops_run_dashboard() {
     host=$(_ops_get_hostname)
 
     while true; do
-        # 1. 采集指标 (0.3s 快速差分，确保前台交互极度流畅)
+        # 1. 采集指标 (0.3s 快速差分，确保前台交互极度流畅；只读展示不污染分钟级历史库与告警状态机)
         local raw_tsv
         raw_tsv=$(ops_collect_metrics 0.3)
-        ops_storage_append "${raw_tsv}"
 
         local ts cpu mem disk rx tx
         IFS=$'\t' read -r ts cpu mem disk rx tx <<< "${raw_tsv}"
 
-        # 2. 评估告警
-        ops_alert_evaluate_all "${cpu}" "${mem}" "${disk}" "${ts}"
+        # 2. 读取当前后台告警状态 (只读，不篡改网络/系统告警状态机)
         local overall_state
         overall_state=$(ops_alert_get_overall_status)
 
@@ -173,16 +171,16 @@ ops_run_dashboard() {
             badge="${COLOR_BG_YELLOW}${COLOR_WHITE} WARNING ${COLOR_RESET}"
         fi
 
-        # 3. 提取历史火花线数据
+        # 3. 提取历史火花线数据并追加当前瞬时采样点用于实时走势预览
         local recent_tsv
-        recent_tsv=$(ops_storage_read_records "today" 30)
+        recent_tsv=$(ops_storage_read_records "today" 29)
         local recent_cpus="" recent_mems=""
         if [[ -n "${recent_tsv}" ]]; then
             recent_cpus=$(echo "${recent_tsv}" | awk -F'\t' '{print $2}' | tr '\n' ' ')
             recent_mems=$(echo "${recent_tsv}" | awk -F'\t' '{print $3}' | tr '\n' ' ')
         fi
-        [[ -z "${recent_cpus}" ]] && recent_cpus="${cpu}"
-        [[ -z "${recent_mems}" ]] && recent_mems="${mem}"
+        recent_cpus="${recent_cpus:+${recent_cpus} }${cpu}"
+        recent_mems="${recent_mems:+${recent_mems} }${mem}"
 
         local spark_cpu spark_mem
         spark_cpu=$(ops_render_sparkline "${recent_cpus}" 0 100 1)
@@ -434,6 +432,10 @@ main() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -c|--config)
+                if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                    ops_log_err "选项 $1 需要指定配置文件路径"
+                    exit "${OPS_EXIT_CONFIG_ERR}"
+                fi
                 export OPS_CONFIG_FILE="$2"
                 shift 2
                 ;;

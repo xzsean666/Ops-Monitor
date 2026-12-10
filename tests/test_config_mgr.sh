@@ -69,9 +69,13 @@ echo "  [PASS] 写入后配置文件保持 0600 权限"
 
 # 6. Webhook 脱敏展示测试
 ops_config_set "WEBHOOK_DINGTALK_SECRET" "SEC123456789ABCDEF" "${OPS_CONFIG_FILE}"
+ops_config_set "WEBHOOK_FEISHU_URL" "https://open.feishu.cn/open-apis/bot/v2/hook/secret_token_9876" "${OPS_CONFIG_FILE}" 2>/dev/null
 masked_list=$(ops_config_list 0)
 echo "${masked_list}" | grep -q "SEC\*\*\*\*\*\*DEF" || { echo "  [FAIL] 敏感凭据脱敏未按预期展示: ${masked_list}"; exit 1; }
-echo "  [PASS] ops_config_list 凭据脱敏掩码验证通过"
+if echo "${masked_list}" | grep -q "secret_token_9876"; then
+    echo "  [FAIL] 飞书路径型 Webhook URL 未脱敏: ${masked_list}"; exit 1
+fi
+echo "  [PASS] ops_config_list 凭据与路径型 URL 脱敏掩码验证通过"
 
 # 7. Base64 导出与导入测试
 b64_str=$(ops_config_export base64)

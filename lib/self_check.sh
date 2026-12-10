@@ -73,9 +73,10 @@ ops_sc_sanitize_text() {
     local raw="${1:-}"
     local max_len="${2:-200}"
     local cleaned
+    # 使用 POSIX 兼容字符类匹配大小写，避免依赖 GNU sed 的 I 标志
     cleaned=$(printf '%s' "${raw}" | tr '\r\n\t' '   ' | sed -E \
-        -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+/-]+=*/\1***REDACTED***/gI' \
-        -e 's/([A-Za-z0-9_]*(token|secret|password|passwd|apikey|api_key)[A-Za-z0-9_]*[[:space:]]*[:=][[:space:]]*)[^[:space:],;"'"'"'\}]+/\1***REDACTED***/gI' \
+        -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[A-Za-z0-9._~+/-]+=*/\1***REDACTED***/g' \
+        -e 's/([A-Za-z0-9_]*([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Aa][Pp][Ii][Kk][Ee][Yy]|[Aa][Pp][Ii]_[Kk][Ee][Yy])[A-Za-z0-9_]*[[:space:]]*[:=][[:space:]]*)[^[:space:],;"'"'"'\}]+/\1***REDACTED***/g' \
         -e 's#(https?://)[^/@:[:space:]]+:[^/@[:space:]]+@#\1***:***@#g')
     if [[ ${#cleaned} -gt ${max_len} ]]; then
         cleaned="${cleaned:0:${max_len}}..."
@@ -326,10 +327,9 @@ ops_sc_probe_health() {
     local tmp_body
     tmp_body=$(mktemp "/tmp/ops_health_XXXXXX")
     local curl_out=""
-    local rc=0
 
     curl_out=$(curl --connect-timeout "${timeout_sec}" --max-time "${timeout_sec}" \
-        -s -o "${tmp_body}" -w "%{http_code}\t%{time_total}" "${url}" 2>/dev/null) || rc=$?
+        -s -o "${tmp_body}" -w "%{http_code}\t%{time_total}" "${url}" 2>/dev/null || true)
     local body=""
     if [[ -f "${tmp_body}" ]]; then
         body=$(cat "${tmp_body}" 2>/dev/null || true)
@@ -439,10 +439,14 @@ ops_sc_probe_self_check() {
     local tmp_body
     tmp_body=$(mktemp "/tmp/ops_sc_XXXXXX")
     local curl_out=""
-    curl_out=$(curl --connect-timeout "${timeout_sec}" --max-time "${timeout_sec}" \
-        -s -o "${tmp_body}" -w "%{http_code}\t%{time_total}" \
-        -H "X-Internal-Health-Token: ${token}" \
-        "${target_url}" 2>/dev/null) || true
+    local safe_tok="${token//\\/\\\\}"
+    safe_tok="${safe_tok//\"/\\\"}"
+    safe_tok="${safe_tok//$'\r'/}"
+    safe_tok="${safe_tok//$'\n'/}"
+    curl_out=$(printf 'header = "X-Internal-Health-Token: %s"\n' "${safe_tok}" | \
+        curl --connect-timeout "${timeout_sec}" --max-time "${timeout_sec}" \
+            -s -K - -o "${tmp_body}" -w "%{http_code}\t%{time_total}" \
+            "${target_url}" 2>/dev/null || true)
 
     local body=""
     if [[ -f "${tmp_body}" ]]; then

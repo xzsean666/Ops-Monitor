@@ -79,7 +79,19 @@ cli_use=$(bash "${BASE_DIR}/ops.sh" current)
 echo "${cli_use}" | grep -q "local" || { echo "  [FAIL] ops current CLI 输出异常"; exit 1; }
 echo "  [PASS] ops node / ops use / ops current 命令行路由测试通过"
 
-# 11. ops update 语法及逻辑测试
+# 11. 节点精确删除回归测试 (包含 '.' 字符不得误删其他节点)
+ops_node_add "node.1" "root@10.0.0.1" --no-deploy >/dev/null
+ops_node_add "nodeA1" "root@10.0.0.2" --no-deploy >/dev/null
+ops_node_remove "node.1" >/dev/null
+if grep -Fq "node.1|" "${OPS_NODES_FILE}"; then
+    echo "  [FAIL] node.1 未被删除"; exit 1
+fi
+if ! grep -Fq "nodeA1|" "${OPS_NODES_FILE}"; then
+    echo "  [FAIL] 删除 node.1 时误删了 nodeA1"; exit 1
+fi
+echo "  [PASS] 节点名称精确匹配删除测试通过"
+
+# 12. ops update 语法及逻辑测试
 bash -n "${BASE_DIR}/ops.sh"
 echo "  [PASS] ops update / ops node update-all 语法检查通过"
 

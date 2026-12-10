@@ -96,17 +96,38 @@ _ops_service_detect_compose_cmd() {
 ops_service_purge_instance_state() {
     local instance_id="$1"
     [[ -z "${instance_id}" ]] && return 0
+    local state_lock="${OPS_SERVICE_STATE_FILE}.lock"
+    ops_state_lock_acquire "${state_lock}" 3 || true
     _ops_service_load_state
     local skey ikey
     skey=$(_ops_service_sanitize_key "${instance_id}")
     ikey="INST_${skey}"
+
+    local -A known_sc=()
+    local raw_known="${OPS_SERVICE_STATE[${ikey}_SC_KNOWN_CHKS]:-}"
+    if [[ -n "${raw_known}" ]]; then
+        local IFS=',' kc
+        for kc in ${raw_known}; do
+            [[ -z "${kc}" ]] && continue
+            known_sc["R_${ikey}_sc_$(_ops_service_sanitize_key "${kc}")"]=1
+        done
+    fi
+
     local k
     for k in "${!OPS_SERVICE_STATE[@]}"; do
-        if [[ "${k}" == "${ikey}_"* || "${k}" == "R_${ikey}_"* ]]; then
+        if [[ "${k}" =~ ^(${ikey})_(DOCKER|HEALTH|SC_LAST_TS|SC_OVERALL|SC_SUMMARY|SC_BAD|SC_LAT|SC_MSG|SC_KNOWN_CHKS|FLAP_UNTIL|RESTART_HIST|INCIDENT_RESTARTS|LAST_RESTART_TS)$ ]]; then
             unset 'OPS_SERVICE_STATE[$k]'
+        elif [[ "${k}" =~ ^R_${ikey}_(container|flapping|health|sc_endpoint)_(STATE|SEV|PEND|RES|FIRST|LAST|STEP|SUM)$ ]]; then
+            unset 'OPS_SERVICE_STATE[$k]'
+        elif [[ "${k}" =~ ^(R_${ikey}_sc_[A-Za-z0-9_]+)_(STATE|SEV|PEND|RES|FIRST|LAST|STEP|SUM)$ ]]; then
+            local rp="${BASH_REMATCH[1]}"
+            if [[ -n "${known_sc[${rp}]+exists}" || -z "${raw_known}" ]]; then
+                unset 'OPS_SERVICE_STATE[$k]'
+            fi
         fi
     done
     _ops_service_save_state
+    ops_state_lock_release
 }
 
 _ops_service_sev_rank() {
@@ -181,6 +202,10 @@ ops_service_silence() {
 
     if [[ -z "${instance_id}" || "${instance_id}" == "-h" || "${instance_id}" == "--help" ]]; then
         echo "用法: ops health silence <实例ID> <秒数 | off>"
+        return 1
+    fi
+    if ! ops_registry_is_valid_id "${instance_id}"; then
+        ops_log_err "实例 ID 非法: ${instance_id}"
         return 1
     fi
 
@@ -460,6 +485,9 @@ ops_service_health_check_one() {
 
     [[ -z "${name}" || -z "${probe_url}" ]] && return 0
 
+    local state_lock="${OPS_SERVICE_STATE_FILE}.lock"
+    ops_state_lock_acquire "${state_lock}" 3 || true
+
     _ops_service_load_state
 
     local s_key
@@ -477,9 +505,9 @@ ops_service_health_check_one() {
     local now_ts
     now_ts="$(date +%s)"
 
-    local probe_res ok_flag lat_ms http_code probe_msg
+    local probe_res ok_flag lat_ms http_code _
     probe_res=$(ops_sc_probe_health "${probe_url}" "${timeout_sec}") || true
-    IFS='|' read -r ok_flag lat_ms http_code probe_msg <<< "${probe_res}"
+    IFS='|' read -r ok_flag lat_ms http_code _ <<< "${probe_res}"
 
     OPS_SERVICE_STATE["${last_code_key}"]="${http_code}"
     OPS_SERVICE_STATE["${last_check_key}"]="${now_ts}"
@@ -582,6 +610,7 @@ ops_service_health_check_one() {
     fi
 
     _ops_service_save_state
+    ops_state_lock_release
 }
 
 # ------------------------------------------------------------------------------
@@ -633,6 +662,7 @@ _ops_service_eval_registered_instances() {
 
     local -A reg_cnames=()
     local -A reg_ikeys=()
+    local -A active_rule_prefixes=()
     for c in "${confs[@]}"; do
         local enabled
         enabled=$(ops_registry_get_var "${c}" "ENABLED" "true")
@@ -647,8 +677,13 @@ _ops_service_eval_registered_instances() {
         [[ -z "${iid}" ]] && continue
         [[ -n "${cname}" ]] && reg_cnames["${cname}"]=1
 
-        local ikey="INST_$(_ops_service_sanitize_key "${iid}")"
+        local ikey
+        ikey="INST_$(_ops_service_sanitize_key "${iid}")"
         reg_ikeys["${ikey}"]=1
+        active_rule_prefixes["R_${ikey}_container"]=1
+        active_rule_prefixes["R_${ikey}_flapping"]=1
+        active_rule_prefixes["R_${ikey}_health"]=1
+        active_rule_prefixes["R_${ikey}_sc_endpoint"]=1
         local sil_res sil_flag sil_rem
         sil_res=$(ops_service_is_silenced "${iid}" || true)
         IFS='|' read -r sil_flag sil_rem <<< "${sil_res}"
@@ -719,6 +754,7 @@ _ops_service_eval_registered_instances() {
             "${cont_pending}" "${inhibit_inst}" "${now_ts}" "${rmode}"
 
         # Layer 3: GET /internal/self-check?mode=fast
+        local sc_ran_checks=0
         local last_sc_ts="${OPS_SERVICE_STATE[${ikey}_SC_LAST_TS]:-0}"
         if [[ "${c_running}" == "true" && "${h_ok}" == "1" ]] && [[ "${force_sc}" == "1" || $(( now_ts - last_sc_ts )) -ge "${sc_interval}" ]]; then
             local sc_token
@@ -754,6 +790,7 @@ _ops_service_eval_registered_instances() {
                 OPS_SERVICE_STATE["${ikey}_SC_MSG"]="${OPS_SC_RESULT[message]:-}"
 
                 if [[ ${#OPS_SC_CHECK_NAMES[@]} -gt 0 ]]; then
+                    sc_ran_checks=1
                     local chk_list_str=""
                     for chk in "${OPS_SC_CHECK_NAMES[@]}"; do
                         [[ -n "${chk_list_str}" ]] && chk_list_str="${chk_list_str},"
@@ -768,6 +805,7 @@ _ops_service_eval_registered_instances() {
                         fi
                         local chk_skey
                         chk_skey=$(_ops_service_sanitize_key "${chk}")
+                        active_rule_prefixes["R_${ikey}_sc_${chk_skey}"]=1
                         if [[ "${cst}" == "error" ]]; then
                             local p_sev="WARNING" p_pend="${sc_deg_pending}"
                             if [[ "${ccrit}" == "critical" ]]; then
@@ -814,6 +852,18 @@ _ops_service_eval_registered_instances() {
                 OPS_SERVICE_STATE["${ikey}_SC_MSG"]="INTERNAL_HEALTH_TOKEN not configured"
             fi
         fi
+
+        # 若本周期未刷新 Layer 3 子项列表，保留历史已知检查项前缀，避免误删状态机
+        if [[ "${sc_ran_checks}" -eq 0 ]]; then
+            local prev_chks="${OPS_SERVICE_STATE[${ikey}_SC_KNOWN_CHKS]:-}"
+            if [[ -n "${prev_chks}" ]]; then
+                local IFS=',' pchk
+                for pchk in ${prev_chks}; do
+                    [[ -z "${pchk}" ]] && continue
+                    active_rule_prefixes["R_${ikey}_sc_$(_ops_service_sanitize_key "${pchk}")"]=1
+                done
+            fi
+        fi
     done
 
     # 孤儿容器发现
@@ -843,12 +893,17 @@ _ops_service_eval_registered_instances() {
         fi
     fi
 
-    # 清理已注销实例的残留状态键，避免幽灵告警
+    # 清理已注销实例（及已移除自检项）的残留状态键，避免幽灵告警
     local st_k
     for st_k in "${!OPS_SERVICE_STATE[@]}"; do
-        if [[ "${st_k}" =~ ^(R_)?(INST_[A-Za-z0-9_]+)_(STATE|SEV|PEND|RES|FIRST|LAST|STEP|SUM|DOCKER|HEALTH|SC_LAST_TS|SC_OVERALL|SC_SUMMARY|SC_BAD|SC_LAT|SC_MSG|SC_KNOWN_CHKS|FLAP_UNTIL|RESTART_HIST|INCIDENT_RESTARTS|LAST_RESTART_TS)$ ]]; then
-            local k_inst="${BASH_REMATCH[2]}"
+        if [[ "${st_k}" =~ ^(INST_[A-Za-z0-9_]+)_(DOCKER|HEALTH|SC_LAST_TS|SC_OVERALL|SC_SUMMARY|SC_BAD|SC_LAT|SC_MSG|SC_KNOWN_CHKS|FLAP_UNTIL|RESTART_HIST|INCIDENT_RESTARTS|LAST_RESTART_TS)$ ]]; then
+            local k_inst="${BASH_REMATCH[1]}"
             if [[ -z "${reg_ikeys[${k_inst}]+exists}" ]]; then
+                unset 'OPS_SERVICE_STATE[$st_k]'
+            fi
+        elif [[ "${st_k}" =~ ^(R_INST_[A-Za-z0-9_]+)_(STATE|SEV|PEND|RES|FIRST|LAST|STEP|SUM)$ ]]; then
+            local r_prefix="${BASH_REMATCH[1]}"
+            if [[ -z "${active_rule_prefixes[${r_prefix}]+exists}" ]]; then
                 unset 'OPS_SERVICE_STATE[$st_k]'
             fi
         fi
@@ -860,6 +915,8 @@ _ops_service_eval_registered_instances() {
 # ------------------------------------------------------------------------------
 ops_service_health_evaluate_all() {
     local force_sc="${1:-0}"
+    local state_lock="${OPS_SERVICE_STATE_FILE}.lock"
+    ops_state_lock_acquire "${state_lock}" 3 || true
     _ops_service_load_state
 
     # 1) 旧格式 SERVICE_HEALTH_CHECKS
@@ -896,6 +953,7 @@ ops_service_health_evaluate_all() {
     ops_service_container_memory_evaluate
 
     _ops_service_save_state
+    ops_state_lock_release
 }
 
 # ------------------------------------------------------------------------------
@@ -1053,6 +1111,10 @@ ops_service_verify() {
 
     if [[ -z "${instance_id}" ]]; then
         ops_log_err "请指定实例 ID: ops health verify <实例ID>"
+        return 1
+    fi
+    if ! ops_registry_is_valid_id "${instance_id}"; then
+        ops_log_err "实例 ID 非法: ${instance_id}"
         return 1
     fi
 
@@ -1228,6 +1290,10 @@ ops_service_logs() {
     d_cmd=$(_ops_service_get_docker_cmd 2>/dev/null || true)
 
     if [[ -n "${target}" ]]; then
+        if ! ops_registry_is_valid_id "${target}"; then
+            ops_log_err "实例 ID 非法: ${target}"
+            return 1
+        fi
         local conf="${OPS_SERVICES_DIR}/${target}.conf"
         if [[ ! -f "${conf}" ]]; then
             ops_log_err "未找到已注册实例: ${target}"
@@ -1343,14 +1409,15 @@ ops_service_health_render_overview() {
             chain=$(ops_registry_get_var "${c}" "CHAIN_LABEL" "")
             rmode=$(ops_registry_get_var "${c}" "RESTART_MODE" "docker")
 
-            local ikey="INST_$(_ops_service_sanitize_key "${iid}")"
+            local ikey
+            ikey="INST_$(_ops_service_sanitize_key "${iid}")"
 
             # Layer 1 实时探查
-            local c_exists="0" c_running="false" c_status="docker_down" c_health="none" c_oom="false" c_restarts="0" c_exit="0" c_started=""
+            local c_exists="0" c_running="false" c_status="docker_down" c_health="none" c_oom="false" c_restarts="0" c_exit="0" _
             if [[ "${docker_ok}" -eq 1 && -n "${cname}" ]]; then
                 local insp
                 insp=$(ops_sc_docker_inspect "${cname}" "${d_cmd}" || true)
-                IFS='|' read -r c_exists c_running c_status c_health c_oom c_restarts c_exit c_started <<< "${insp}"
+                IFS='|' read -r c_exists c_running c_status c_health c_oom c_restarts c_exit _ <<< "${insp}"
             fi
 
             # Layer 2 实时探查

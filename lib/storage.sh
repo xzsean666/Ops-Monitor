@@ -106,9 +106,46 @@ ops_storage_archive() {
     archive_dir=$(ops_config_get "ARCHIVE_DIR" "")
     local retention_days
     retention_days=$(ops_config_get "RETENTION_DAYS" "1")
+    if ! [[ "${retention_days}" =~ ^[0-9]+$ ]] || [[ "${retention_days}" -lt 1 ]]; then
+        retention_days=1
+    fi
+
+    # 计算保留截止日期 keep_since (YYYYMMDD): 保留最近 retention_days 天，严格早于该日期的文件归档/清理
+    local keep_since="${today}"
+    if [[ "${retention_days}" -gt 1 ]]; then
+        keep_since=$(awk -v ymd="${today}" -v days="$(( retention_days - 1 ))" '
+        BEGIN {
+            y = int(substr(ymd, 1, 4));
+            m = int(substr(ymd, 5, 2));
+            d = int(substr(ymd, 7, 2));
+            a = int((14 - m) / 12);
+            yy = y + 4800 - a;
+            mm = m + 12 * a - 3;
+            jdn = d + int((153 * mm + 2) / 5) + 365 * yy + int(yy / 4) - int(yy / 100) + int(yy / 400) - 32045;
+            jdn -= days;
+            l = jdn + 68569;
+            n = int((4 * l) / 146097);
+            l = l - int((146097 * n + 3) / 4);
+            i = int((4000 * (l + 1)) / 1461001);
+            l = l - int((1461 * i) / 4) + 31;
+            j = int((80 * l) / 2447);
+            dd = l - int((2447 * j) / 80);
+            l = int(j / 11);
+            mm2 = j + 2 - 12 * l;
+            yy2 = 100 * (n - 49) + i + l;
+            printf "%04d%02d%02d", yy2, mm2, dd;
+        }')
+    fi
 
     if [[ ! -d "${OPS_CURRENT_DATA_DIR}" ]]; then
         return 0
+    fi
+
+    local lock_held=0
+    if [[ "${force}" == "1" ]]; then
+        if ops_lock_acquire 3; then
+            lock_held=1
+        fi
     fi
 
     # 遍历当前目录下的所有 metrics_*.tsv 文件
@@ -122,8 +159,8 @@ ops_storage_archive() {
         if [[ "${fname}" =~ ^metrics_([0-9]{8})\.tsv$ ]]; then
             local file_date="${BASH_REMATCH[1]}"
             
-            # 若是当天文件且非强制归档，跳过
-            if [[ "${file_date}" == "${today}" ]] && [[ "${force}" != "1" ]]; then
+            # 非强制模式下保留最近 RETENTION_DAYS 天数据 (file_date >= keep_since)
+            if [[ "${force}" != "1" ]] && [[ "${file_date}" -ge "${keep_since}" ]]; then
                 continue
             fi
 
@@ -150,5 +187,7 @@ ops_storage_archive() {
             fi
         fi
     done
+
+    [[ "${lock_held}" -eq 1 ]] && ops_lock_release
     return 0
 }

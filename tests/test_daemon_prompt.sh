@@ -17,9 +17,10 @@ trap cleanup EXIT
 
 echo "=== [TEST] 开始测试守护进程与 SSH 探针 ==="
 
-# 1. 语法检查
+# 1. POSIX sh 与 bash 语法检查
+sh -n "${BASE_DIR}/systemd/ops-prompt.sh"
 bash -n "${BASE_DIR}/systemd/ops-prompt.sh"
-echo "  [PASS] systemd/ops-prompt.sh bash -n 语法检查通过"
+echo "  [PASS] systemd/ops-prompt.sh POSIX sh / bash -n 语法检查通过"
 
 # 2. 非交互模式 100% 静默测试 (模拟 SCP/SFTP/远程管道)
 prompt_output=$(echo "" | bash "${BASE_DIR}/systemd/ops-prompt.sh" 2>&1)

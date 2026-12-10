@@ -312,6 +312,93 @@ for sk in "${!OPS_SERVICE_STATE[@]}"; do
         echo "  [FAIL] unregister 后仍残留状态键: ${sk}"; exit 1
     fi
 done
-echo "  [PASS] 审计回归测试 (DB默认端口/401快速失败/注销状态清理) 全部通过"
+
+# 10.8 审计回归测试: 多轮 PENDING 防抖、FIRING 冷却不刷屏、恢复通知与前缀隔离
+curl() {
+    local out_file="" url=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o) out_file="$2"; shift 2 ;;
+            http://*|https://*) url="$1"; shift ;;
+            *) shift ;;
+        esac
+    done
+    if [[ "${url}" == *"/internal/self-check"* ]]; then
+        if [[ "${MOCK_SC_MODE}" == "ok" ]]; then
+            [[ -n "${out_file}" ]] && printf '{"schemaVersion":"1.0","overallStatus":"ok","summary":{"total":1,"ok":1,"degraded":0,"error":0,"skipped":0},"checks":{"database":{"status":"ok","criticality":"critical","category":"database","message":"ok"}}}' > "${out_file}"
+            printf "200\t0.010"
+        else
+            [[ -n "${out_file}" ]] && printf '{"schemaVersion":"1.0","overallStatus":"error","summary":{"total":1,"ok":0,"degraded":0,"error":1,"skipped":0},"checks":{"database":{"status":"error","criticality":"critical","category":"database","message":"down"}}}' > "${out_file}"
+            printf "503\t0.010"
+        fi
+    else
+        [[ -n "${out_file}" ]] && printf '{"status":"ok"}' > "${out_file}"
+        printf "200\t0.005"
+    fi
+}
+
+echo "running" > "${DOCKER_STATE_FILE}"
+ops_registry_register --id api --container api-c1 --port 4301 >/dev/null
+ops_registry_register --id api_v2 --container api-c2 --port 4302 >/dev/null
+cat > "${TMP_DIR}/app2.env" <<'EOF'
+PORT=4301
+CONTAINER_NAME=api-c1
+INTERNAL_HEALTH_TOKEN=tok_api_1_real_value
+EOF
+ops_registry_register --id api --container api-c1 --port 4301 --env "${TMP_DIR}/app2.env" >/dev/null
+
+OPS_CONF["SELF_CHECK_ERROR_PENDING"]="2"
+OPS_CONF["RESOLVE_STABLE_COUNT"]="2"
+OPS_CONF["ALERT_REPEAT_BACKOFF_SEC"]="600,1800"
+OPS_CONF["SEND_RESOLVED_ALERTS"]="true"
+
+# 第 1 次 error -> PENDING (不应触发告警)
+MOCK_SC_MODE="db_down"
+SERVICE_WEBHOOK_CALLS=0
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 0 ]] || {
+    echo "  [FAIL] PENDING=2 时第 1 次 error 不应立即告警, 实际: ${SERVICE_WEBHOOK_CALLS}"; exit 1
+}
+_ops_service_load_state
+[[ "${OPS_SERVICE_STATE[R_INST_api_sc_database_STATE]:-}" == "PENDING" ]] || {
+    echo "  [FAIL] 状态应保持为 PENDING, 实际: ${OPS_SERVICE_STATE[R_INST_api_sc_database_STATE]:-}"; exit 1
+}
+
+# 第 2 次 error -> FIRING (触发 1 次告警)
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 1 ]] || {
+    echo "  [FAIL] PENDING=2 时第 2 次 error 应触发 1 次告警, 实际: ${SERVICE_WEBHOOK_CALLS}"; exit 1
+}
+_ops_service_load_state
+[[ "${OPS_SERVICE_STATE[R_INST_api_sc_database_STATE]:-}" == "FIRING" ]] || {
+    echo "  [FAIL] 状态应推进至 FIRING, 实际: ${OPS_SERVICE_STATE[R_INST_api_sc_database_STATE]:-}"; exit 1
+}
+
+# 第 3 次 error -> 冷却期内抑制不重复告警
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 1 ]] || {
+    echo "  [FAIL] FIRING 冷却期内不应重复触发告警, 实际: ${SERVICE_WEBHOOK_CALLS}"; exit 1
+}
+
+# 注销前缀更长的 api_v2 不得误删 api 的状态，且 api_v2 状态必须清除
+ops_registry_unregister api_v2 >/dev/null
+ops_service_health_evaluate_all 1
+_ops_service_load_state
+[[ "${OPS_SERVICE_STATE[R_INST_api_sc_database_STATE]:-}" == "FIRING" ]] || {
+    echo "  [FAIL] 注销 api_v2 不应破坏 api 的 FIRING 状态"; exit 1
+}
+
+# 连续 2 次恢复正常 -> 触发 RESOLVED 通知并回到 OK
+MOCK_SC_MODE="ok"
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 1 ]] || {
+    echo "  [FAIL] RESOLVE_STABLE_COUNT=2 第 1 次恢复不应立即发恢复通知"; exit 1
+}
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 2 && "${LAST_SERVICE_RECOVERED}" -eq 1 ]] || {
+    echo "  [FAIL] 连续 2 次正常后应发送恢复通知 (calls=${SERVICE_WEBHOOK_CALLS}, rec=${LAST_SERVICE_RECOVERED})"; exit 1
+}
+ops_registry_unregister api >/dev/null
+echo "  [PASS] 审计回归测试 (PENDING防抖/FIRING冷却/RESOLVED恢复/前缀隔离/注销清理) 全部通过"
 
 echo "=== [TEST] lib/service_health.sh 所有测试通过! ==="

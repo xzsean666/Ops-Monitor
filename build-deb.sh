@@ -6,7 +6,8 @@
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="1.0.0"
+VERSION=$(grep -m1 '^OPS_VERSION=' "${BASE_DIR}/lib/common.sh" 2>/dev/null | cut -d'"' -f2)
+VERSION="${VERSION:-1.0.0}"
 PACKAGE_NAME="ops-monitor"
 DEB_NAME="${PACKAGE_NAME}_${VERSION}_all.deb"
 DIST_DIR="${BASE_DIR}/dist"

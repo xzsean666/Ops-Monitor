@@ -96,4 +96,21 @@ ops_storage_archive 0
 [[ ! -f "${OLD_TSV_2}" ]] || { echo "  [FAIL] 无归档目录时旧文件未被清理"; exit 1; }
 echo "  [PASS] 无归档目录时旧文件安全清理测试通过"
 
+# 8. RETENTION_DAYS 多天保留策略验证
+RECENT_DATE=$(date -d "1 day ago" +%Y%m%d 2>/dev/null || awk -v ymd="${today}" 'BEGIN {
+    y=int(substr(ymd,1,4)); m=int(substr(ymd,5,2)); d=int(substr(ymd,7,2));
+    a=int((14-m)/12); yy=y+4800-a; mm=m+12*a-3;
+    jdn=d+int((153*mm+2)/5)+365*yy+int(yy/4)-int(yy/100)+int(yy/400)-32045-1;
+    l=jdn+68569; n=int((4*l)/146097); l=l-int((146097*n+3)/4); i=int((4000*(l+1))/1461001);
+    l=l-int((1461*i)/4)+31; j=int((80*l)/2447); dd=l-int((2447*j)/80); l=int(j/11);
+    printf "%04d%02d%02d", 100*(n-49)+i+l, j+2-12*l, dd;
+}')
+RECENT_TSV="${OPS_CURRENT_DATA_DIR}/metrics_${RECENT_DATE}.tsv"
+echo -e "${OPS_TSV_HEADER}\n1767312000\t10.0\t20.0\t30.0\t40.0\t50.0" > "${RECENT_TSV}"
+OPS_CONF["RETENTION_DAYS"]="3"
+OPS_CONF["ARCHIVE_DIR"]="${TMP_DIR}/archive"
+ops_storage_archive 0
+[[ -f "${RECENT_TSV}" ]] || { echo "  [FAIL] RETENTION_DAYS=3 时昨天文件不应被归档删除"; exit 1; }
+echo "  [PASS] RETENTION_DAYS=3 保留窗口校验通过"
+
 echo "=== [TEST] lib/storage.sh 所有测试通过! ==="

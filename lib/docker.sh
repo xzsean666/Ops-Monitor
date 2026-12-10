@@ -132,14 +132,13 @@ ops_docker_show_overview() {
     local stopped_containers=0
 
     local -A container_status_map
-    local -A container_image_map
     local -A container_health_map
     local -A container_restart_map
     local -A container_oom_map
     local -a all_cnames=()
 
     if [[ -n "${ps_data}" ]]; then
-        while IFS=$'\t' read -r cid cname cstatus cimage || [[ -n "${cid}" ]]; do
+        while IFS=$'\t' read -r cid cname cstatus _ || [[ -n "${cid}" ]]; do
             [[ -z "${cid}" ]] && continue
             total_containers=$(( total_containers + 1 ))
             if [[ "${cstatus}" == Up* ]]; then
@@ -149,8 +148,6 @@ ops_docker_show_overview() {
             fi
             container_status_map["${cname}"]="${cstatus}"
             container_status_map["${cid}"]="${cstatus}"
-            container_image_map["${cname}"]="${cimage}"
-            container_image_map["${cid}"]="${cimage}"
             container_health_map["${cname}"]="-"
             container_restart_map["${cname}"]="0"
             container_oom_map["${cname}"]="false"
@@ -164,7 +161,7 @@ ops_docker_show_overview() {
         # shellcheck disable=SC2086
         batch_insp=$(${d_cmd} inspect --format '{{.Name}}|{{.State.Running}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.OOMKilled}}|{{.RestartCount}}' "${all_cnames[@]}" 2>/dev/null || true)
         if [[ -n "${batch_insp}" ]]; then
-            while IFS='|' read -r b_name b_run b_st b_health b_oom b_rst || [[ -n "${b_name}" ]]; do
+            while IFS='|' read -r b_name _ b_st b_health b_oom b_rst || [[ -n "${b_name}" ]]; do
                 [[ -z "${b_name}" || -z "${b_st}" ]] && continue
                 b_name="${b_name#/}"
                 container_health_map["${b_name}"]="${b_health:-none}"
@@ -173,6 +170,19 @@ ops_docker_show_overview() {
             done <<< "${batch_insp}"
         fi
     fi
+
+    # 预加载容器名 -> 已注册实例ID 映射表，避免明细循环内 N*M 重复读盘
+    local -A reg_iid_by_cname=()
+    local rconf
+    while IFS= read -r rconf; do
+        [[ -z "${rconf}" ]] && continue
+        local renabled rcname riid
+        renabled=$(ops_registry_get_var "${rconf}" "ENABLED" "true")
+        [[ "${renabled}" != "true" ]] && continue
+        rcname=$(ops_registry_get_var "${rconf}" "CONTAINER_NAME" "")
+        riid=$(ops_registry_get_var "${rconf}" "INSTANCE_ID" "")
+        [[ -n "${rcname}" && -n "${riid}" ]] && reg_iid_by_cname["${rcname}"]="${riid}"
+    done < <(ops_registry_list_confs)
 
     # 读取服务健康状态缓存 (支持独立 source lib/docker.sh 与主入口联动)
     if declare -f _ops_service_load_state >/dev/null 2>&1; then
@@ -252,7 +262,7 @@ EOF
     echo -e "${COLOR_DIM}─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────${COLOR_RESET}"
 
     if [[ -n "${stats_data}" ]]; then
-        while IFS=$'\t' read -r cid cname cpu_perc mem_usage mem_perc net_io block_io pids || [[ -n "${cid}" ]]; do
+        while IFS=$'\t' read -r cid cname cpu_perc mem_usage mem_perc net_io block_io _ || [[ -n "${cid}" ]]; do
             [[ -z "${cid}" ]] && continue
 
             # 截取容器名称（若超过 19 字符）
@@ -282,11 +292,9 @@ EOF
 
             # 关联已注册服务 API/Self-Check 状态
             local disp_api="-"
-            local reg_conf=""
-            reg_conf=$(ops_registry_find_by_container "${cname}" 2>/dev/null || true)
-            if [[ -n "${reg_conf}" ]]; then
-                local reg_iid reg_ikey cached_h cached_sc
-                reg_iid=$(ops_registry_get_var "${reg_conf}" "INSTANCE_ID" "")
+            local reg_iid="${reg_iid_by_cname[${cname}]:-}"
+            if [[ -n "${reg_iid}" ]]; then
+                local reg_ikey cached_h cached_sc
                 reg_ikey="INST_$(printf '%s' "${reg_iid}" | tr -cd 'A-Za-z0-9_')"
                 cached_h="${OPS_SERVICE_STATE[${reg_ikey}_HEALTH]:-}"
                 cached_sc="${OPS_SERVICE_STATE[${reg_ikey}_SC_OVERALL]:-}"
@@ -309,6 +317,7 @@ EOF
             # CPU 数值与颜色
             local cpu_val="${cpu_perc%%%}"
             cpu_val=$(echo "${cpu_val}" | tr -d '[:space:]')
+            [[ "${cpu_val}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || cpu_val="0.00"
             local cpu_col="${COLOR_GREEN}"
             local cpu_bar="░"
             local cpu_int=0
@@ -326,6 +335,7 @@ EOF
             # 内存数值与颜色
             local mem_val="${mem_perc%%%}"
             mem_val=$(echo "${mem_val}" | tr -d '[:space:]')
+            [[ "${mem_val}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || mem_val="0.00"
             local mem_col="${COLOR_GREEN}"
             local mem_bar="░"
             local mem_int=0

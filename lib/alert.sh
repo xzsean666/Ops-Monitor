@@ -188,6 +188,9 @@ ops_alert_evaluate_all() {
     rx_mb=$(awk -v k="${rx_val:-0}" 'BEGIN { printf "%.2f", (k / 1024.0) }')
     tx_mb=$(awk -v k="${tx_val:-0}" 'BEGIN { printf "%.2f", (k / 1024.0) }')
 
+    local state_lock="${OPS_ALERT_STATE_FILE}.lock"
+    ops_state_lock_acquire "${state_lock}" 3 || true
+
     _ops_alert_load_state
 
     # 读取配置阈值
@@ -210,6 +213,7 @@ ops_alert_evaluate_all() {
     _ops_alert_eval_metric "NET_TX" "${tx_mb}" "${net_tx_thresh}" "${net_consecutive}" "${cooldown_min}" "${now_ts}" " MB/s"
 
     _ops_alert_save_state
+    ops_state_lock_release
 }
 
 # ------------------------------------------------------------------------------
@@ -341,8 +345,8 @@ ops_alert_show_overview() {
     # 1. 采集当前即时指标 (0.5s 快速差分)
     local raw_metrics
     raw_metrics=$(ops_collect_metrics 0.5)
-    local ts cpu_val mem_val disk_val rx_val tx_val
-    IFS=$'\t' read -r ts cpu_val mem_val disk_val rx_val tx_val <<< "${raw_metrics}"
+    local _ cpu_val mem_val disk_val rx_val tx_val
+    IFS=$'\t' read -r _ cpu_val mem_val disk_val rx_val tx_val <<< "${raw_metrics}"
 
     local rx_mb tx_mb
     rx_mb=$(awk -v k="${rx_val:-0}" 'BEGIN { printf "%.2f", (k / 1024.0) }')
@@ -478,7 +482,7 @@ EOF
         while IFS= read -r item || [[ -n "${item}" ]]; do
             item=$(echo "${item}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
             [[ -z "${item}" || "${item}" =~ ^# ]] && continue
-            IFS='|' read -r s_name s_url s_cmd _ <<< "${item}"
+            IFS='|' read -r s_name s_url _ <<< "${item}"
             [[ -z "${s_name}" || -z "${s_url}" ]] && continue
             local s_key
             s_key=$(echo "${s_name}" | tr -cd 'A-Za-z0-9_')

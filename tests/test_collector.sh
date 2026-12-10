@@ -105,4 +105,34 @@ mock_tx=$(echo "${mock_net}" | awk '{print $2}')
 [[ "${mock_tx}" == "5120.0" ]] || { echo "  [FAIL] Mock 网络 TX 计算错误, 期望 5120.0, 实际 '${mock_tx}'"; exit 1; }
 echo "  [PASS] Mock 网络 RX/TX 计算精准度验证通过 (RX: 10240.0 KB/s, TX: 5120.0 KB/s)"
 
+# 4.4 冒号粘连与 Docker 虚拟网卡去重回归测试
+cat << 'EOF' > "${OPS_PROC_ROOT}/net/dev"
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 999999        0    0    0    0     0          0         0   999999        0    0    0    0     0       0          0
+docker0: 5000000      0    0    0    0     0          0         0  5000000        0    0    0    0     0       0          0
+veth1a2b3c: 5000000   0    0    0    0     0          0         0  5000000        0    0    0    0     0       0          0
+br-1234abcd: 5000000  0    0    0    0     0          0         0  5000000        0    0    0    0     0       0          0
+enp4s0:10000000000   11    0    0    0     0          0         0 20000000000      22    0    0    0     0       0          0
+EOF
+(
+    sleep 0.05
+    cat << 'EOF' > "${OPS_PROC_ROOT}/net/dev"
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 999999        0    0    0    0     0          0         0   999999        0    0    0    0     0       0          0
+docker0: 9000000      0    0    0    0     0          0         0  9000000        0    0    0    0     0       0          0
+veth1a2b3c: 9000000   0    0    0    0     0          0         0  9000000        0    0    0    0     0       0          0
+br-1234abcd: 9000000  0    0    0    0     0          0         0  9000000        0    0    0    0     0       0          0
+enp4s0:10001048576   11    0    0    0     0          0         0 20000524288      22    0    0    0     0       0          0
+EOF
+) &
+mock_net2=$(ops_collect_net 0.1)
+mock_rx2=$(echo "${mock_net2}" | awk '{print $1}')
+mock_tx2=$(echo "${mock_net2}" | awk '{print $2}')
+[[ "${mock_rx2}" == "10240.0" && "${mock_tx2}" == "5120.0" ]] || {
+    echo "  [FAIL] 粘连冒号或 Docker 网卡过滤计算错误: RX=${mock_rx2}, TX=${mock_tx2}"; exit 1
+}
+echo "  [PASS] 粘连冒号解析与 Docker 虚拟网卡去重验证通过"
+
 echo "=== [TEST] lib/collector.sh 所有测试通过! ==="

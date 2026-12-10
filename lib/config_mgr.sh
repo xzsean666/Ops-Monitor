@@ -164,7 +164,7 @@ ops_config_validate_val() {
             fi
             ;;
         SERVICE_HEALTH_CHECKS)
-            if [[ -n "${val}" ]] && [[ "${val}" =~ [\`\$\&\<\>] ]]; then
+            if [[ -n "${val}" ]] && [[ "${val}" =~ [\"\`\$\&\<\>] ]]; then
                 ops_log_err "SERVICE_HEALTH_CHECKS 包含非法特殊字符: '${val}'"
                 return 1
             fi
@@ -406,9 +406,22 @@ ops_config_set() {
     mv -f "${tmp_file}" "${target_file}"
     ops_secure_file "${target_file}"
 
-    # 更新当前内存缓存
+    # 更新当前内存缓存 (日志脱敏输出敏感凭据)
     OPS_CONF["${key}"]="${val}"
-    ops_log_info "已更新配置: ${key}=${val} -> ${target_file}"
+    local log_val="${val}"
+    if [[ "${key}" =~ SECRET ]] && [[ -n "${val}" ]]; then
+        log_val=$(ops_config_mask_secret "${val}")
+    elif [[ "${key}" =~ URL ]] && [[ -n "${val}" ]]; then
+        if [[ "${val}" =~ ^(https?://[^/]+)(/.*)$ ]]; then
+            local upath="${BASH_REMATCH[2]}"
+            local utail="****"
+            [[ ${#upath} -ge 4 ]] && utail="${upath: -4}"
+            log_val="${BASH_REMATCH[1]}/...****${utail}"
+        else
+            log_val="****"
+        fi
+    fi
+    ops_log_info "已更新配置: ${key}=${log_val} -> ${target_file}"
     return 0
 }
 
@@ -440,13 +453,15 @@ ops_config_list() {
             if [[ "${k}" =~ SECRET ]] && [[ -n "${v}" ]]; then
                 v=$(ops_config_mask_secret "${v}")
             elif [[ "${k}" =~ URL ]] && [[ -n "${v}" ]]; then
-                # Webhook URL 掩码 token 部分
-                if [[ "${v}" =~ ^(https?://[^/]+/[^?]+)(\?.*)?$ ]]; then
-                    local base="${BASH_REMATCH[1]}"
-                    local q="${BASH_REMATCH[2]}"
-                    if [[ -n "${q}" ]]; then
-                        v="${base}?[PROTECTED]"
-                    fi
+                # Webhook URL 全路径脱敏掩码 (覆盖路径型与查询型 token)
+                if [[ "${v}" =~ ^(https?://[^/]+)(/.*)$ ]]; then
+                    local origin="${BASH_REMATCH[1]}"
+                    local path="${BASH_REMATCH[2]}"
+                    local tail="****"
+                    [[ ${#path} -ge 4 ]] && tail="${path: -4}"
+                    v="${origin}/...****${tail}"
+                else
+                    v="****"
                 fi
             fi
         fi
