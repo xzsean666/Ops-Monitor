@@ -106,8 +106,10 @@ ops_service_purge_instance_state() {
     local -A known_sc=()
     local raw_known="${OPS_SERVICE_STATE[${ikey}_SC_KNOWN_CHKS]:-}"
     if [[ -n "${raw_known}" ]]; then
-        local IFS=',' kc
-        for kc in ${raw_known}; do
+        local -a kc_arr=()
+        local kc
+        IFS=',' read -r -a kc_arr <<< "${raw_known}"
+        for kc in "${kc_arr[@]}"; do
             [[ -z "${kc}" ]] && continue
             known_sc["R_${ikey}_sc_$(_ops_service_sanitize_key "${kc}")"]=1
         done
@@ -141,9 +143,8 @@ _ops_service_sev_rank() {
 _ops_service_backoff_for_step() {
     local schedule_str="$1"
     local step="$2"
-    local IFS=','
     local -a arr=()
-    read -r -a arr <<< "${schedule_str:-600,1800,3600,7200}"
+    IFS=',' read -r -a arr <<< "${schedule_str:-600,1800,3600,7200}"
     if [[ ${#arr[@]} -eq 0 ]]; then
         echo 600
         return 0
@@ -412,9 +413,10 @@ _ops_service_attempt_auto_restart() {
     local raw_hist="${OPS_SERVICE_STATE[${ikey}_RESTART_HIST]:-}"
     local -a new_hist=()
     if [[ -n "${raw_hist}" ]]; then
-        local IFS=','
+        local -a hist_arr=()
         local ts_item
-        for ts_item in ${raw_hist}; do
+        IFS=',' read -r -a hist_arr <<< "${raw_hist}"
+        for ts_item in "${hist_arr[@]}"; do
             [[ -z "${ts_item}" ]] && continue
             if [[ $(( now_ts - ts_item )) -le "${flap_window}" ]]; then
                 new_hist+=("${ts_item}")
@@ -456,10 +458,17 @@ _ops_service_attempt_auto_restart() {
         local dc_cmd
         dc_cmd=$(_ops_service_detect_compose_cmd "${d_cmd}")
         if [[ -n "${dc_cmd}" ]]; then
+            local abs_env
+            abs_env=$(ops_registry_resolve_abs_env "${work_dir}" "${env_file}")
             ops_log_info "[自动自愈] 正在通过 Compose 拉起实例 ${iid} (${svc_name})..."
             # shellcheck disable=SC2086
             (
-                cd "${work_dir}" && ENV_FILE="${env_file}" ${dc_cmd} --env-file "${env_file}" up -d --no-deps "${svc_name}" >/dev/null 2>&1
+                cd "${work_dir}" && \
+                if [[ -n "${env_file}" && -n "${abs_env}" && -f "${abs_env}" ]]; then
+                    ENV_FILE="${env_file}" ${dc_cmd} --env-file "${env_file}" up -d --no-deps "${svc_name}" >/dev/null 2>&1
+                else
+                    ${dc_cmd} up -d --no-deps "${svc_name}" >/dev/null 2>&1
+                fi
             ) || ops_log_warn "[自动自愈] Compose 拉起返回非 0"
             return 0
         fi
@@ -475,6 +484,18 @@ _ops_service_attempt_auto_restart() {
 # ------------------------------------------------------------------------------
 # 4. 旧版单服务健康探测与自愈评估 (向后兼容 SERVICE_HEALTH_CHECKS)
 # ------------------------------------------------------------------------------
+_ops_service_run_legacy_restart() {
+    local restart_cmd="${1:-}"
+    [[ -z "${restart_cmd}" ]] && return 0
+
+    ops_log_info "[服务自愈] 正在执行自愈命令: ${restart_cmd}"
+    local -a cmd_parts=()
+    read -r -a cmd_parts <<< "${restart_cmd}"
+    if [[ ${#cmd_parts[@]} -gt 0 ]]; then
+        "${cmd_parts[@]}" >/dev/null 2>&1 || ops_log_warn "[服务自愈] 自愈命令返回非 0 状态码"
+    fi
+}
+
 ops_service_health_check_one() {
     local name="$1"
     local probe_url="$2"
@@ -556,11 +577,7 @@ ops_service_health_check_one() {
             if [[ "${elapsed}" -ge "${cooldown_sec}" ]]; then
                 ops_log_warn "[服务告警触发] ${name} 持续异常 (${err_detail})，冷却期结束再次告警与自愈"
                 ops_webhook_broadcast_service "${name}" "${probe_url}" "${http_code}" "服务持续异常 (${err_detail})，冷却期结束再次触发自愈" 0 "${restart_cmd}" "CRITICAL"
-
-                if [[ -n "${restart_cmd}" ]]; then
-                    ops_log_info "[服务自愈] 正在执行自愈命令: ${restart_cmd}"
-                    eval "${restart_cmd}" >/dev/null 2>&1 || ops_log_warn "[服务自愈] 自愈命令返回非 0 状态码"
-                fi
+                _ops_service_run_legacy_restart "${restart_cmd}"
 
                 OPS_SERVICE_STATE["${state_key}"]="COOLDOWN"
                 OPS_SERVICE_STATE["${last_alert_key}"]="${now_ts}"
@@ -573,11 +590,7 @@ ops_service_health_check_one() {
             if [[ "${consecutive_req}" -le 1 ]]; then
                 ops_log_warn "[服务告警触发] ${name} 探活失败 (${err_detail})，立即告警并自愈"
                 ops_webhook_broadcast_service "${name}" "${probe_url}" "${http_code}" "服务探活异常 (${err_detail})，触发告警与自愈" 0 "${restart_cmd}" "CRITICAL"
-
-                if [[ -n "${restart_cmd}" ]]; then
-                    ops_log_info "[服务自愈] 正在执行自愈命令: ${restart_cmd}"
-                    eval "${restart_cmd}" >/dev/null 2>&1 || ops_log_warn "[服务自愈] 自愈命令返回非 0 状态码"
-                fi
+                _ops_service_run_legacy_restart "${restart_cmd}"
 
                 OPS_SERVICE_STATE["${state_key}"]="COOLDOWN"
                 OPS_SERVICE_STATE["${count_key}"]="1"
@@ -592,11 +605,7 @@ ops_service_health_check_one() {
             if [[ "${fail_count}" -ge "${consecutive_req}" ]]; then
                 ops_log_warn "[服务告警触发] ${name} 连续探活失败达 ${fail_count} 次 (${err_detail})，触发告警与自愈"
                 ops_webhook_broadcast_service "${name}" "${probe_url}" "${http_code}" "连续 ${fail_count} 次探活失败 (${err_detail})，正在执行自愈" 0 "${restart_cmd}" "CRITICAL"
-
-                if [[ -n "${restart_cmd}" ]]; then
-                    ops_log_info "[服务自愈] 正在执行自愈命令: ${restart_cmd}"
-                    eval "${restart_cmd}" >/dev/null 2>&1 || ops_log_warn "[服务自愈] 自愈命令返回非 0 状态码"
-                fi
+                _ops_service_run_legacy_restart "${restart_cmd}"
 
                 OPS_SERVICE_STATE["${state_key}"]="COOLDOWN"
                 OPS_SERVICE_STATE["${count_key}"]="${fail_count}"
@@ -689,11 +698,11 @@ _ops_service_eval_registered_instances() {
         IFS='|' read -r sil_flag sil_rem <<< "${sil_res}"
 
         # Layer 1: Container Inspect
-        local c_exists="0" c_running="false" c_status="docker_down" c_health="none" c_oom="false" c_restarts="0" c_exit="0" c_started=""
+        local c_exists="0" c_running="false" c_status="docker_down" c_health="none" c_oom="false" c_restarts="0" c_exit="0" _
         if [[ "${docker_ok}" -eq 1 && -n "${cname}" ]]; then
             local insp
             insp=$(ops_sc_docker_inspect "${cname}" "${d_cmd}" || true)
-            IFS='|' read -r c_exists c_running c_status c_health c_oom c_restarts c_exit c_started <<< "${insp}"
+            IFS='|' read -r c_exists c_running c_status c_health c_oom c_restarts c_exit _ <<< "${insp}"
         fi
 
         OPS_SERVICE_STATE["${ikey}_DOCKER"]="${c_running}|${c_status}|${c_health}|${c_oom}|${c_restarts}|${c_exit}"
@@ -857,8 +866,10 @@ _ops_service_eval_registered_instances() {
         if [[ "${sc_ran_checks}" -eq 0 ]]; then
             local prev_chks="${OPS_SERVICE_STATE[${ikey}_SC_KNOWN_CHKS]:-}"
             if [[ -n "${prev_chks}" ]]; then
-                local IFS=',' pchk
-                for pchk in ${prev_chks}; do
+                local -a pchk_arr=()
+                local pchk
+                IFS=',' read -r -a pchk_arr <<< "${prev_chks}"
+                for pchk in "${pchk_arr[@]}"; do
                     [[ -z "${pchk}" ]] && continue
                     active_rule_prefixes["R_${ikey}_sc_$(_ops_service_sanitize_key "${pchk}")"]=1
                 done
@@ -967,45 +978,68 @@ ops_service_container_memory_evaluate() {
     local d_cmd=""
     d_cmd=$(_ops_service_get_docker_cmd 2>/dev/null) || return 0
 
-    local stats_raw
+    local stats_raw=""
     # shellcheck disable=SC2086
-    stats_raw=$(${d_cmd} stats --no-stream --format "{{.Name}}\t{{.MemPerc}}\t{{.MemUsage}}" 2>/dev/null || echo "")
-    [[ -z "${stats_raw}" ]] && return 0
+    if ! stats_raw=$(${d_cmd} stats --no-stream --format "{{.Name}}\t{{.MemPerc}}\t{{.MemUsage}}" 2>/dev/null); then
+        return 0
+    fi
 
-    while IFS=$'\t' read -r c_name c_mem_perc c_mem_usage || [[ -n "${c_name}" ]]; do
-        [[ -z "${c_name}" || -z "${c_mem_perc}" ]] && continue
+    local -A active_cmem=()
+    local now_ts
+    now_ts="$(date +%s)"
 
-        local clean_perc
-        clean_perc=$(echo "${c_mem_perc}" | tr -cd '0-9.')
-        [[ -z "${clean_perc}" ]] && continue
+    if [[ -n "${stats_raw}" ]]; then
+        while IFS=$'\t' read -r c_name c_mem_perc c_mem_usage || [[ -n "${c_name}" ]]; do
+            [[ -z "${c_name}" || -z "${c_mem_perc}" ]] && continue
 
-        local is_high
-        is_high=$(awk -v val="${clean_perc}" -v th="${threshold}" 'BEGIN { print (val >= th) ? 1 : 0 }')
+            local clean_perc
+            clean_perc=$(echo "${c_mem_perc}" | tr -cd '0-9.')
+            [[ -z "${clean_perc}" ]] && continue
 
-        local s_key
-        s_key="CMEM_$(_ops_service_sanitize_key "${c_name}")"
-        local state_key="${s_key}_STATE"
-        local last_alert_key="${s_key}_LAST_ALERT"
-        local cur_state="${OPS_SERVICE_STATE[${state_key}]:-NORMAL}"
-        local last_alert_ts="${OPS_SERVICE_STATE[${last_alert_key}]:-0}"
-        local now_ts
-        now_ts="$(date +%s)"
+            local is_high
+            is_high=$(awk -v val="${clean_perc}" -v th="${threshold}" 'BEGIN { print (val >= th) ? 1 : 0 }')
 
-        if [[ "${is_high}" -eq 1 ]]; then
-            if [[ "${cur_state}" != "ALERTED" || $(( now_ts - last_alert_ts )) -ge 1800 ]]; then
-                ops_log_warn "[容器内存告警] 容器 ${c_name} 内存占用达 ${c_mem_perc} (>= 阈值 ${threshold}%)，当前用量: ${c_mem_usage}"
-                ops_webhook_broadcast_service "${c_name}" "Docker Container Memory" "${c_mem_perc}" "容器内存占比达 ${c_mem_perc} (当前用量: ${c_mem_usage}, 预警阈值: ${threshold}%)，存在 OOM 崩溃风险，请及时排查！" 0 "" "WARNING"
-                OPS_SERVICE_STATE["${state_key}"]="ALERTED"
-                OPS_SERVICE_STATE["${last_alert_key}"]="${now_ts}"
+            local s_key
+            s_key="CMEM_$(_ops_service_sanitize_key "${c_name}")"
+            active_cmem["${s_key}"]=1
+
+            local state_key="${s_key}_STATE"
+            local last_alert_key="${s_key}_LAST_ALERT"
+            local sev_key="${s_key}_SEV"
+            local mem_key="${s_key}_MEM"
+            local cur_state="${OPS_SERVICE_STATE[${state_key}]:-NORMAL}"
+            local last_alert_ts="${OPS_SERVICE_STATE[${last_alert_key}]:-0}"
+
+            if [[ "${is_high}" -eq 1 ]]; then
+                OPS_SERVICE_STATE["${sev_key}"]="WARNING"
+                OPS_SERVICE_STATE["${mem_key}"]="${c_mem_perc}"
+                if [[ "${cur_state}" != "ALERTED" || $(( now_ts - last_alert_ts )) -ge 1800 ]]; then
+                    ops_log_warn "[容器内存告警] 容器 ${c_name} 内存占用达 ${c_mem_perc} (>= 阈值 ${threshold}%)，当前用量: ${c_mem_usage}"
+                    ops_webhook_broadcast_service "${c_name}" "Docker Container Memory" "${c_mem_perc}" "容器内存占比达 ${c_mem_perc} (当前用量: ${c_mem_usage}, 预警阈值: ${threshold}%)，存在 OOM 崩溃风险，请及时排查！" 0 "" "WARNING"
+                    OPS_SERVICE_STATE["${state_key}"]="ALERTED"
+                    OPS_SERVICE_STATE["${last_alert_key}"]="${now_ts}"
+                fi
+            else
+                if [[ "${cur_state}" == "ALERTED" ]]; then
+                    ops_log_info "[容器内存恢复] 容器 ${c_name} 内存已回落至安全水位 (${c_mem_perc} < ${threshold}%)"
+                    ops_webhook_broadcast_service "${c_name}" "Docker Container Memory" "${c_mem_perc}" "容器内存已恢复至安全水位 (${c_mem_perc} < ${threshold}%, 当前用量: ${c_mem_usage})" 1 "" "INFO"
+                    OPS_SERVICE_STATE["${state_key}"]="NORMAL"
+                fi
+                unset "OPS_SERVICE_STATE[${sev_key}]" "OPS_SERVICE_STATE[${mem_key}]"
             fi
-        else
-            if [[ "${cur_state}" == "ALERTED" ]]; then
-                ops_log_info "[容器内存恢复] 容器 ${c_name} 内存已回落至安全水位 (${c_mem_perc} < ${threshold}%)"
-                ops_webhook_broadcast_service "${c_name}" "Docker Container Memory" "${c_mem_perc}" "容器内存已恢复至安全水位 (${c_mem_perc} < ${threshold}%, 当前用量: ${c_mem_usage})" 1 "" "INFO"
-                OPS_SERVICE_STATE["${state_key}"]="NORMAL"
+        done <<< "${stats_raw}"
+    fi
+
+    # 清理已销毁/停止容器残留的 CMEM_* 状态键，避免幽灵告警
+    local ck
+    for ck in "${!OPS_SERVICE_STATE[@]}"; do
+        if [[ "${ck}" =~ ^(CMEM_[A-Za-z0-9_]+)_(STATE|LAST_ALERT|SEV|MEM)$ ]]; then
+            local c_prefix="${BASH_REMATCH[1]}"
+            if [[ -z "${active_cmem[${c_prefix}]+exists}" ]]; then
+                unset "OPS_SERVICE_STATE[${ck}]"
             fi
         fi
-    done <<< "${stats_raw}"
+    done
 }
 
 # ------------------------------------------------------------------------------
@@ -1015,6 +1049,7 @@ ops_service_health_get_overall_status() {
     _ops_service_load_state
 
     local overall="NORMAL"
+    local k
     for k in "${!OPS_SERVICE_STATE[@]}"; do
         if [[ "${k}" == R_*_STATE ]]; then
             local val="${OPS_SERVICE_STATE[${k}]}"
@@ -1029,6 +1064,17 @@ ops_service_health_get_overall_status() {
             elif [[ "${val}" == "PENDING" ]]; then
                 overall="WARN"
             fi
+        elif [[ "${k}" == CMEM_*_STATE ]]; then
+            local val="${OPS_SERVICE_STATE[${k}]}"
+            local base="${k%_STATE}"
+            local sev="${OPS_SERVICE_STATE[${base}_SEV]:-WARNING}"
+            if [[ "${val}" == "ALERTED" ]]; then
+                if [[ "${sev}" == "CRITICAL" ]]; then
+                    echo "CRITICAL"
+                    return 0
+                fi
+                overall="WARN"
+            fi
         elif [[ "${k}" == *"_STATE" ]]; then
             local val="${OPS_SERVICE_STATE[${k}]}"
             if [[ "${val}" == "COOLDOWN" || "${val}" == "ALERTED" ]]; then
@@ -1041,6 +1087,24 @@ ops_service_health_get_overall_status() {
     done
 
     echo "${overall}"
+}
+
+ops_get_combined_overall_status() {
+    local host_st="NORMAL" svc_st="NORMAL"
+    if declare -f ops_alert_get_overall_status >/dev/null 2>&1; then
+        host_st=$(ops_alert_get_overall_status)
+    fi
+    if declare -f ops_service_health_get_overall_status >/dev/null 2>&1; then
+        svc_st=$(ops_service_health_get_overall_status)
+    fi
+
+    if [[ "${host_st}" == "CRITICAL" || "${svc_st}" == "CRITICAL" ]]; then
+        echo "CRITICAL"
+    elif [[ "${host_st}" == "WARN" || "${svc_st}" == "WARN" ]]; then
+        echo "WARN"
+    else
+        echo "NORMAL"
+    fi
 }
 
 # ------------------------------------------------------------------------------

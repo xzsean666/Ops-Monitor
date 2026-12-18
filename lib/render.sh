@@ -373,9 +373,11 @@ ops_render_status_card() {
     local uptime_str
     uptime_str=$(uptime -p 2>/dev/null || uptime | awk -F',' '{print $1}')
 
-    # 查询告警状态
+    # 查询综合告警状态 (主机指标 + 三层服务健康，纯本地状态缓存零阻塞)
     local overall_state="NORMAL"
-    if declare -f ops_alert_get_overall_status >/dev/null 2>&1; then
+    if declare -f ops_get_combined_overall_status >/dev/null 2>&1; then
+        overall_state=$(ops_get_combined_overall_status)
+    elif declare -f ops_alert_get_overall_status >/dev/null 2>&1; then
         overall_state=$(ops_alert_get_overall_status)
     fi
 
@@ -384,6 +386,29 @@ ops_render_status_card() {
         badge="${COLOR_BG_RED}${COLOR_WHITE} CRITICAL ${COLOR_RESET}"
     elif [[ "${overall_state}" == "WARN" ]]; then
         badge="${COLOR_BG_YELLOW}${COLOR_WHITE} WARNING ${COLOR_RESET}"
+    fi
+
+    # 汇总三层服务健康状态缓存 (仅读盘，不产生额外探测耗时)
+    local srv_summary_line=""
+    if declare -f ops_service_health_get_overall_status >/dev/null 2>&1 && declare -f ops_registry_list_confs >/dev/null 2>&1; then
+        local reg_cnt=0
+        local _c
+        while IFS= read -r _c; do
+            [[ -n "${_c}" ]] && reg_cnt=$(( reg_cnt + 1 ))
+        done < <(ops_registry_list_confs)
+        local legacy_checks=""
+        legacy_checks=$(ops_config_get "SERVICE_HEALTH_CHECKS" "")
+        if [[ "${reg_cnt}" -gt 0 || -n "${legacy_checks}" ]]; then
+            local svc_state
+            svc_state=$(ops_service_health_get_overall_status)
+            if [[ "${svc_state}" == "CRITICAL" ]]; then
+                srv_summary_line="│  服务健康: ${COLOR_RED}🔴 CRITICAL${COLOR_RESET} (注册实例: ${reg_cnt}，运行 ${COLOR_CYAN}ops health${COLOR_RESET} 排查)"
+            elif [[ "${svc_state}" == "WARN" ]]; then
+                srv_summary_line="│  服务健康: ${COLOR_YELLOW}🟡 WARNING${COLOR_RESET} (注册实例: ${reg_cnt}，运行 ${COLOR_CYAN}ops health${COLOR_RESET} 排查)"
+            else
+                srv_summary_line="│  服务健康: ${COLOR_GREEN}🟢 NORMAL${COLOR_RESET} (已监管实例: ${reg_cnt})"
+            fi
+        fi
     fi
 
     # 提取最近 15 个 CPU 采样点渲染火花线
@@ -414,7 +439,8 @@ ${COLOR_BOLD}├─────────────────────�
 │  网络 吞吐量: RX ${COLOR_GREEN}${rx} KB/s${COLOR_RESET}  |  TX ${COLOR_CYAN}${tx} KB/s${COLOR_RESET}
 │
 │  CPU 近期趋势: ${spark}
-${COLOR_BOLD}└────────────────────────────────────────────────────────────────────────┘${COLOR_RESET}
-
 EOF
+    [[ -n "${srv_summary_line}" ]] && echo -e "${srv_summary_line}"
+    echo -e "${COLOR_BOLD}└────────────────────────────────────────────────────────────────────────┘${COLOR_RESET}"
+    echo ""
 }

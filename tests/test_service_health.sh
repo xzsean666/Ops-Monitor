@@ -401,4 +401,99 @@ ops_service_health_evaluate_all 1
 ops_registry_unregister api >/dev/null
 echo "  [PASS] 审计回归测试 (PENDING防抖/FIRING冷却/RESOLVED恢复/前缀隔离/注销清理) 全部通过"
 
+# 10.9 容器内存预警、WARN 级别对齐与销毁清理测试
+OPS_CONF["ALERT_CONTAINER_MEM_THRESHOLD"]="80"
+MOCK_MEM_MODE="high"
+MOCK_DOCKER_CMEM="${TMP_DIR}/mock_docker_cmem"
+cat > "${MOCK_DOCKER_CMEM}" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "info" ]]; then
+    exit 0
+elif [[ "$1" == "stats" ]]; then
+    if [[ "${MOCK_MEM_MODE:-}" == "high" ]]; then
+        printf "api-mem\t88.5%%\t885MiB / 1GiB\n"
+    elif [[ "${MOCK_MEM_MODE:-}" == "low" ]]; then
+        printf "api-mem\t42.0%%\t420MiB / 1GiB\n"
+    fi
+    exit 0
+fi
+EOF
+chmod +x "${MOCK_DOCKER_CMEM}"
+OPS_DOCKER_CMD="${MOCK_DOCKER_CMEM}"
+export MOCK_MEM_MODE
+
+SERVICE_WEBHOOK_CALLS=0
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 1 ]] || { echo "  [FAIL] 容器高内存应触发 1 次预警"; exit 1; }
+[[ "$(ops_service_health_get_overall_status)" == "WARN" ]] || {
+    echo "  [FAIL] 容器内存预警 overall status 应为 WARN, 实际: $(ops_service_health_get_overall_status)"; exit 1
+}
+
+MOCK_MEM_MODE="low"
+ops_service_health_evaluate_all 1
+[[ "${SERVICE_WEBHOOK_CALLS}" -eq 2 && "${LAST_SERVICE_RECOVERED}" -eq 1 ]] || {
+    echo "  [FAIL] 容器内存回落应发送恢复通知"; exit 1
+}
+[[ "$(ops_service_health_get_overall_status)" == "NORMAL" ]] || {
+    echo "  [FAIL] 容器内存恢复后 overall status 应为 NORMAL"; exit 1
+}
+
+MOCK_MEM_MODE="high"
+ops_service_health_evaluate_all 1
+MOCK_MEM_MODE="empty"
+ops_service_health_evaluate_all 1
+_ops_service_load_state
+for sk in "${!OPS_SERVICE_STATE[@]}"; do
+    if [[ "${sk}" == CMEM_apimem* ]]; then
+        echo "  [FAIL] 容器消失后应清理 CMEM 残留键: ${sk}"; exit 1
+    fi
+done
+echo "  [PASS] 容器内存预警 (WARN 对齐/恢复通知/销毁清理) 测试通过"
+
+# 10.10 Compose 无 .env 兼容与孤儿容器发现测试
+mkdir -p "${TMP_DIR}/proj_noenv"
+touch "${TMP_DIR}/proj_noenv/docker-compose.yml"
+ops_registry_register --id noenv --dir "${TMP_DIR}/proj_noenv" --container noenv-c --port 4399 >/dev/null
+
+COMPOSE_ARGS_LOG="${TMP_DIR}/compose_args.log"
+: > "${COMPOSE_ARGS_LOG}"
+MOCK_DOCKER_COMP="${TMP_DIR}/mock_docker_comp"
+cat > "${MOCK_DOCKER_COMP}" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == "info" ]]; then
+    exit 0
+elif [[ "\$1" == "compose" && "\$2" == "version" ]]; then
+    exit 0
+elif [[ "\$1" == "compose" ]]; then
+    echo "\$*" >> "${COMPOSE_ARGS_LOG}"
+    exit 0
+elif [[ "\$1" == "inspect" ]]; then
+    echo "false|exited|none|false|0|1|2026-12-09T00:00:00Z"
+elif [[ "\$1" == "ps" ]]; then
+    printf "orphan-svc\tUp 5 minutes\n"
+fi
+EOF
+chmod +x "${MOCK_DOCKER_COMP}"
+OPS_DOCKER_CMD="${MOCK_DOCKER_COMP}"
+OPS_CONF["CONTAINER_UNHEALTHY_PENDING"]="1"
+OPS_CONF["AUTO_RESTART_BACKOFF_SEC"]="0"
+OPS_CONF["DOCKER_SERVICE_LABEL"]="app=demo"
+OPS_CONF["ORPHAN_CONTAINER_ALERT"]="true"
+
+ops_service_health_evaluate_all 1
+grep -q "up -d --no-deps backend" "${COMPOSE_ARGS_LOG}" || {
+    echo "  [FAIL] Compose 无 .env 重启未正确触发"; exit 1
+}
+if grep -q -- "--env-file" "${COMPOSE_ARGS_LOG}"; then
+    echo "  [FAIL] 无 .env 时不应传入 --env-file 参数: $(cat "${COMPOSE_ARGS_LOG}")"; exit 1
+fi
+
+ops_service_health_evaluate_all 1
+_ops_service_load_state
+[[ "${OPS_SERVICE_STATE[R_HOST_orphan_containers_STATE]:-}" == "FIRING" ]] || {
+    echo "  [FAIL] 孤儿容器告警应触发 FIRING, 实际: ${OPS_SERVICE_STATE[R_HOST_orphan_containers_STATE]:-}"; exit 1
+}
+ops_registry_unregister noenv >/dev/null
+echo "  [PASS] Compose 无 .env 兼容与孤儿容器发现测试通过"
+
 echo "=== [TEST] lib/service_health.sh 所有测试通过! ==="

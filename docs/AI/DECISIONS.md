@@ -47,7 +47,7 @@
 - **状态**：ACCEPTED
 - **背景**：用户要求极简安装、易升级，且优先支持 Debian/Ubuntu 环境下的 `.deb` 包或 `apt` 仓库安装。
 - **决策**：
-  - 建立标准 `debian/` 维护结构，提供 `build-deb.sh` 构建脚本，支持生成 `ops-monitor_<version>_all.deb`。
+  - 建立标准 `debian/` 维护结构，提供 `build-deb.sh` 构建脚本，动态读取 `lib/common.sh` 中的 `OPS_VERSION` 生成 `ops-monitor_<version>_all.deb`（发版升级时需同步更新 `debian/control` 的 `Version:` 字段）。
   - 在 `debian/conffiles` 中保护 `/etc/ops-monitor/ops.conf`，确保在 `apt upgrade` 时不被出厂默认配置覆盖。
   - `postinst` 钩子负责软链接 `/usr/local/bin/ops`、设置 `0600` 权限及无缝重启 `ops-daemon.service`。
 - **影响与后果**：
@@ -85,3 +85,25 @@
   - 在 `${OPS_CONFIG_DIR}/services.d/<id>.conf` 维护 `0600` 权限实例注册表（不落盘明文 `INTERNAL_HEALTH_TOKEN`，运行时动态从 `.env` 安全读取），并保持对旧版 `SERVICE_HEALTH_CHECKS` 配置的完全向后兼容。
 - **影响与后果**：
   - 优点：在保持零外部依赖与 `<15MB` 内存占用的同时，实现与 Guardian 完全一致的 API 通信契约与高可靠自愈闭环。
+
+---
+
+## ADR-009: 去中心化免 Agent SSH 多节点代理与上下文切换
+- **状态**：ACCEPTED
+- **背景**：运维人员往往同时管理多台服务器，逐台登录或部署中心化 Server/Database 运维成本高。
+- **决策**：
+  - 在本地 `${OPS_CONFIG_DIR}/nodes.conf`（`0600`）维护 SSH 节点注册表，支持从 `~/.ssh/config` 自动发现导入。
+  - 通过 `ops use <node>` / `ops switch` 维护活动节点上下文（`active_node`），并将 `status`、`docker`、`health`、`alert`、`history`、`dashboard` 透明路由至远程节点执行；同时提供 `ops update --all` 通过 SSH 数据流推送本地构建的 `.deb` 完成集群热更新。
+- **影响与后果**：
+  - 优点：无需中心控制台与额外端口暴露，开箱即可纳管任意可 SSH 访问的 Linux 主机。
+
+---
+
+## ADR-010: 双文件描述符排他锁分离与零泄露凭据传递
+- **状态**：ACCEPTED
+- **背景**：后台采集写入 TSV 与多状态机（`alert.state`、`service_health.state`）更新并发发生时，共用单一文件锁 `fd 200` 易造成相互阻塞；此外，直接通过 `curl -H "X-Internal-Health-Token: ..."` 传参会在 `/proc/<pid>/cmdline` 中短暂暴露密钥。
+- **决策**：
+  - 将数据写入/归档锁（`fd 200`，`ops_lock_acquire`）与可重入状态锁（`fd 201`，`ops_state_lock_acquire`）彻底解耦，并用复合块 `{ exec ...; } 2>/dev/null` 隔离文件描述符重定向。
+  - `lib/self_check.sh` 统一通过 `curl -K -` 从标准输入向 `curl` 传递 `X-Internal-Health-Token` 请求头。
+- **影响与后果**：
+  - 优点：消除状态读写竞争与嵌套锁死锁风险，并杜绝本地进程列表窥探敏感自检凭据。

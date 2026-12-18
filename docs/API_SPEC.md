@@ -120,18 +120,32 @@
 ### 4.1 方式一：注册标准化实例（推荐）
 
 ```bash
-# 基于项目目录与 .env 自动提取 PORT、CONTAINER_NAME、INTERNAL_HEALTH_TOKEN 等信息
+# 基于项目目录与 .env 自动提取 PORT、BACKEND_CONTAINER_NAME/CONTAINER_NAME、STAGE、CHAIN、INTERNAL_HEALTH_TOKEN 等信息
 ops health register --id prod --dir /app/my-project --env .env
 
 # 或直接指定容器名与端口（免项目目录）
 ops health register --id api --container my-api --port 4000 --env /app/.env
+
+# 完整选项示例（自定义重启策略、自检地址与告警前缀）
+ops health register --id stag \
+  --dir /app/my-project --env .env.staging \
+  --container my-api-stag --service backend --port 4001 \
+  --auto-restart true --restart-mode compose \
+  --prefix "[STAGING | my-api]"
 ```
 
-注册完成后，可通过以下命令完成上线验真与日常运维：
-- `ops health verify prod`：执行前置依赖检查 + `/health` 轮询 + `/internal/self-check?mode=full` 验真。
-- `ops health`：查看三层综合状态大盘（Docker 状态、`/health` 延迟、深度自检探针详情）。
-- `ops health silence prod 300`：发布期间设置 300 秒维护静默，避免误告警与自动重启。
-- `ops docker`：容器资源看板同步联动展示各容器 `HEALTH` 状态、重启次数与注册服务自检结果。
+**常用运维与验真命令**：
+- `ops health verify <id> [--skip-preflight] [--no-alert] [--mode fast|full]`：
+  依次执行前置依赖检查（Docker Daemon、最小磁盘空间 `PREFLIGHT_MIN_FREE_DISK_MB`、从 `.env` 解析 `DATABASE_URL` 检查本机 PostgreSQL/MySQL/Redis/MongoDB 端口就绪）+ `/health` 轮询 + `/internal/self-check?mode=full` 多轮验真（`401`/`403` 立即失败不重试，`degraded` 依据 `STARTUP_ALLOW_DEGRADED` 放行并发 `WARNING`）。
+- `ops health` / `ops service`：查看三层综合状态大盘（Docker 状态、`/health` 延迟、深度自检探针详情、熔断与静默状态）。
+- `ops health silence <id> <秒|off>`：发布/重启期间设置维护静默，屏蔽误告警与自动重启。
+- `ops health <list|logs|unregister>`：查看已注册实例（`0600` 权限，零明文 Token 落盘）、查看容器日志或注销实例。
+- `ops docker`：容器资源看板同步联动展示各容器 `HEALTH` 状态、重启次数（`!` 表示曾触发 `OOMKilled`）与注册服务 `API/SC` 结果。
+
+**高阶防护机制（在 `ops.conf` 中配置）**：
+- **容器内存防 OOM 预警**：`ALERT_CONTAINER_MEM_THRESHOLD=80`（通过 `docker stats` 监控单容器内存占比，提前捕捉 V8 堆内存或容器 OOM 风险）。
+- **根因抑制与防震荡熔断**：`ENABLE_INHIBITION="true"`（Docker/容器异常抑制衍生接口告警，`database` error 抑制 `scheduler` 告警）；`FLAP_WINDOW_SEC=900` / `FLAP_MAX_RESTARTS=3` / `FLAP_COOLDOWN_SEC=1800`（防止容器崩溃重启死循环）。
+- **未注册孤儿容器发现**：配置 `DOCKER_SERVICE_LABEL="app=my-backend"` 且 `ORPHAN_CONTAINER_ALERT="true"` 时，自动发现并预警同标签但未注册至 `services.d` 的孤儿容器。
 
 ### 4.2 方式二：兼容传统 `SERVICE_HEALTH_CHECKS` 配置
 

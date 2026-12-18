@@ -31,8 +31,8 @@ mkdir -p "${BUILD_ROOT}/etc/systemd/system"
 mkdir -p "${BUILD_ROOT}/etc/profile.d"
 mkdir -p "${BUILD_ROOT}/usr/local/bin"
 
-# 2. 复制 DEBIAN 控制文件与维护脚本
-cp "${BASE_DIR}/debian/control" "${BUILD_ROOT}/DEBIAN/control"
+# 2. 复制 DEBIAN 控制文件与维护脚本 (动态同步 Version 至 control)
+sed "s/^Version:.*/Version: ${VERSION}/" "${BASE_DIR}/debian/control" > "${BUILD_ROOT}/DEBIAN/control"
 cp "${BASE_DIR}/debian/conffiles" "${BUILD_ROOT}/DEBIAN/conffiles"
 cp "${BASE_DIR}/debian/postinst" "${BUILD_ROOT}/DEBIAN/postinst"
 cp "${BASE_DIR}/debian/prerm" "${BUILD_ROOT}/DEBIAN/prerm"

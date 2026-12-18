@@ -27,6 +27,11 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     
     echo "${contents}" | grep -q "./opt/ops-monitor/ops.sh" || { echo "  [FAIL] 包内缺少 /opt/ops-monitor/ops.sh"; exit 1; }
     echo "${contents}" | grep -q "./opt/ops-monitor/lib/common.sh" || { echo "  [FAIL] 包内缺少 lib/common.sh"; exit 1; }
+    echo "${contents}" | grep -q "./opt/ops-monitor/lib/docker.sh" || { echo "  [FAIL] 包内缺少 lib/docker.sh"; exit 1; }
+    echo "${contents}" | grep -q "./opt/ops-monitor/lib/node_mgr.sh" || { echo "  [FAIL] 包内缺少 lib/node_mgr.sh"; exit 1; }
+    echo "${contents}" | grep -q "./opt/ops-monitor/lib/self_check.sh" || { echo "  [FAIL] 包内缺少 lib/self_check.sh"; exit 1; }
+    echo "${contents}" | grep -q "./opt/ops-monitor/lib/service_registry.sh" || { echo "  [FAIL] 包内缺少 lib/service_registry.sh"; exit 1; }
+    echo "${contents}" | grep -q "./opt/ops-monitor/lib/service_health.sh" || { echo "  [FAIL] 包内缺少 lib/service_health.sh"; exit 1; }
     echo "${contents}" | grep -q "./etc/ops-monitor/ops.conf" || { echo "  [FAIL] 包内缺少 /etc/ops-monitor/ops.conf"; exit 1; }
     echo "${contents}" | grep -q "./etc/profile.d/ops-prompt.sh" || { echo "  [FAIL] 包内缺少 SSH 探针"; exit 1; }
     echo "  [PASS] 包内文件目录结构检查通过"

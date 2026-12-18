@@ -160,9 +160,13 @@ ops_run_dashboard() {
         local ts cpu mem disk rx tx
         IFS=$'\t' read -r ts cpu mem disk rx tx <<< "${raw_tsv}"
 
-        # 2. 读取当前后台告警状态 (只读，不篡改网络/系统告警状态机)
+        # 2. 读取当前后台综合告警状态 (主机 + 三层服务缓存，只读不篡改状态机)
         local overall_state
-        overall_state=$(ops_alert_get_overall_status)
+        if declare -f ops_get_combined_overall_status >/dev/null 2>&1; then
+            overall_state=$(ops_get_combined_overall_status)
+        else
+            overall_state=$(ops_alert_get_overall_status)
+        fi
 
         local badge="${COLOR_BG_GREEN}${COLOR_WHITE} NORMAL ${COLOR_RESET}"
         if [[ "${overall_state}" == "CRITICAL" ]]; then

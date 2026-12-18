@@ -221,14 +221,17 @@ ops node docker web-prod
 # 3. 查看远程服务器告警中心状态:
 ops node alert web-prod
 
-# 4. 查看远程服务器历史指标图表:
+# 4. 查看远程服务器三层服务健康大盘 (支持子命令如 verify/list/logs):
+ops node health web-prod
+
+# 5. 查看远程服务器历史指标图表:
 ops node history web-prod cpu
 
-# 5. 打开远程服务器的实时交互看板 (需要 TTY):
+# 6. 打开远程服务器的实时交互看板 (需要 TTY):
 ops web-prod
 # 或 ops node dashboard web-prod
 
-# 6. 一键 SSH 登录到远程节点:
+# 7. 一键 SSH 登录到远程节点:
 ops ssh web-prod
 ```
 
@@ -252,98 +255,80 @@ ops use local
 
 ---
 
-## 6. Docker 容器自愈保活与告警配置实战
+## 6. Docker 后端服务三层预警、自愈与保活实战
 
-这是 Ops-Monitor 最强大的运维特性之一：**针对关键 Docker 业务容器，结合 HTTP 端点探活 + 容器异常状态机（退出/崩溃/OOM）识别 + 自动执行自愈命令 + Webhook 报警与恢复通知**。
+Ops-Monitor 提供两套 Docker 后端服务监控与自愈接入方案：**推荐的三层深度自检模式（`ops health register`）**与**传统轻量探活兼容模式（`SERVICE_HEALTH_CHECKS`）**。
 
-### 6.1 工作原理流程
+### 6.1 工作原理流程（三层巡检 + 根因抑制 + 防震荡熔断）
 ```mermaid
 flowchart TD
-    A["定时探测任务 (collect_loop)"] --> B["HTTP 探活 (curl GET)"]
-    B -->|HTTP 200/3xx 正常| C["恢复判定: 若此前处于故障，发送恢复通知"]
-    B -->|连接超时 / HTTP 异常| D["智能检查容器状态 (docker inspect)"]
-    D --> E{"是否配置了 docker restart/start?"}
-    E -->|是| F["解析 State.Status, ExitCode, OOMKilled"]
-    E -->|否| G["记录 HTTP 探测失败"]
-    F -->|exited / dead / OOMKilled| H["直接判定致命故障 (绕过防抖)"]
-    F -->|running 但无响应| I["进入连续失败防抖计数 (SUSPECTED)"]
-    G --> I
-    I -->|连续失败达到阈值| H
-    H --> J["触发 Webhook 告警 (附带 ExitCode/OOM 原因)"]
-    J --> K["执行自愈命令 (如 docker restart <name>)"]
-    K --> L["进入静默冷却周期 (COOLDOWN 防抖)"]
+    A["定时巡检 (ops_service_health_evaluate_all)"] --> B["Layer 0/1: Docker Daemon & docker inspect"]
+    B -->|容器停止/Exited/OOMKilled/Unhealthy| C{"是否处于维护静默 (silence)?"}
+    C -->|否| D["触发容器告警 + 退避自动重启 (受 FLAP_MAX_RESTARTS 熔断保护)"]
+    D --> E["根因抑制: 屏蔽该实例 /health 与 self-check 衍生告警"]
+    B -->|容器 Running| F["Layer 2: GET /health 轻量探活"]
+    F -->|失败| G["进入 PENDING 防抖 -> FIRING 告警 (并抑制 Layer 3)"]
+    F -->|HTTP 2xx| H["Layer 3: GET /internal/self-check?mode=fast (纯 AWK 解析)"]
+    H -->|database error| I["CRITICAL 告警 (并抑制 scheduler 衍生告警)"]
+    H -->|degraded / 非关键异常| J["WARNING 预警 (按阶梯退避冷却防刷屏)"]
+    H -->|全部正常| K["连续 RESOLVE_STABLE_COUNT 次正常后发送恢复通知"]
+    A --> L["容器内存防 OOM 巡检 (docker stats vs ALERT_CONTAINER_MEM_THRESHOLD)"]
 ```
 
-### 6.2 配置文件规范 (`/etc/ops-monitor/ops.conf`)
-编辑配置文件以启用容器保活与报警：
+### 6.2 方式一：三层深度自检与预警接入（推荐）
+1. **注册容器化服务实例**（配置文件自动落盘为 `0600` 权限的 `/etc/ops-monitor/services.d/<id>.conf`，不存储明文 `INTERNAL_HEALTH_TOKEN`）：
+   ```bash
+   # 从项目目录与 .env 自动提取 PORT / CONTAINER_NAME / INTERNAL_HEALTH_TOKEN
+   ops health register --id prod --dir /app/my-backend --env .env
+
+   # 查看已注册实例
+   ops health list
+   ```
+2. **上线/重启后执行发布验真**：
+   ```bash
+   # 执行前置检查 (Docker/磁盘/本机数据库端口) + /health 轮询 + /internal/self-check?mode=full
+   ops health verify prod
+   ```
+3. **发布或维护期间临时静默（防止误重启）**：
+   ```bash
+   ops health silence prod 300    # 静默 300 秒
+   ops health silence prod off    # 提前解除静默
+   ```
+4. **开启容器内存防 OOM 预警与 Webhook 通道**（`/etc/ops-monitor/ops.conf`）：
+   ```ini
+   WEBHOOK_FEISHU_URL="https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx"
+   ALERT_CONTAINER_MEM_THRESHOLD=80
+   ENABLE_INHIBITION="true"
+   FLAP_WINDOW_SEC=900
+   FLAP_MAX_RESTARTS=3
+   FLAP_COOLDOWN_SEC=1800
+   ```
+
+### 6.3 方式二：传统轻量探活规则（向后兼容 `SERVICE_HEALTH_CHECKS`）
+对于暂未接入 `/internal/self-check` 的容器或宿主机服务，可直接在 `/etc/ops-monitor/ops.conf` 中配置管道规则：
 ```ini
-# ==============================================================================
-# /etc/ops-monitor/ops.conf 核心配置片段
-# ==============================================================================
-
-# 1. 配置 Webhook 报警通道 (至少配置一项)
-WEBHOOK_FEISHU_URL="https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-WEBHOOK_DINGTALK_URL="https://oapi.dingtalk.com/robot/send?access_token=xxxx"
-WEBHOOK_DINGTALK_SECRET=""
-WEBHOOK_WECOM_URL="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx"
-WEBHOOK_SLACK_URL="https://hooks.slack.com/services/xxxx"
-
-# 2. 容器内存超限阈值告警 (防 V8 堆内存 / 容器隐式 OOM 盲区)
-ALERT_CONTAINER_MEM_THRESHOLD=80
-
-# 3. 业务服务健康探测与 Docker 自愈保活规则
 # 格式规范: 服务名|探活URL|重启自愈命令(可选)|连续失败次数(可选)|冷却分钟(可选)|超时秒(可选)
 # 多个服务使用分号 ; 或换行分隔
 SERVICE_HEALTH_CHECKS="AstarFi-Backend|http://127.0.0.1:10101/health|docker restart astar-fi-backend-v2-stag|2|10|5; WebApp-Nginx|http://127.0.0.1:80/ping|docker restart my-nginx|1|5|3"
 
-# 全局默认参数 (当规则未单独指定时生效)
-SERVICE_HEALTH_CONSECUTIVE=2             # 连续探测失败次数才触发告警 (防抖)
-SERVICE_HEALTH_COOLDOWN_MINUTES=10       # 自愈后抑制重复告警的静默时长 (分钟)
-SERVICE_HEALTH_TIMEOUT_SECONDS=5         # 单次 HTTP 请求超时 (秒)
+SERVICE_HEALTH_CONSECUTIVE=2             # 默认连续探测失败次数 (防抖)
+SERVICE_HEALTH_COOLDOWN_MINUTES=10       # 默认自愈与告警冷却时长 (分钟)
+SERVICE_HEALTH_TIMEOUT_SECONDS=5         # 默认 HTTP 请求超时 (秒)
 ```
 
-### 6.3 针对远程服务器配置 Docker 保活的操作步骤
-若要为远程服务器 `web-prod` 配置 Docker 保活报警：
+### 6.4 针对远程服务器配置与验证
+```bash
+# 1. 确保远程节点已部署 Ops-Monitor
+ops node deploy web-prod
 
-1. **步骤一：确认远程节点已部署 Ops-Monitor**
-   ```bash
-   ops node deploy web-prod
-   ```
-
-2. **步骤二：配置远程机器的 `/etc/ops-monitor/ops.conf`**
-   通过 SSH 写入或修改远程配置：
-   ```bash
-   ssh root@web-prod "cat << 'EOF' >> /etc/ops-monitor/ops.conf
-
-   # Docker 保活配置
-   WEBHOOK_FEISHU_URL=\"https://open.feishu.cn/open-apis/bot/v2/hook/xxxx\"
-   SERVICE_HEALTH_CHECKS=\"MyContainer|http://127.0.0.1:8080/health|docker restart my-container-name|2|10|5\"
-   ALERT_CONTAINER_MEM_THRESHOLD=85
-   EOF
-   chmod 0600 /etc/ops-monitor/ops.conf
-   systemctl restart ops-daemon
-   "
-   ```
-
-3. **步骤三：验证探活与自愈规则**
-   ```bash
-   # 查看远程服务的健康状态:
-   ops node status web-prod
-   # 或进入远程上下文检查:
-   ops use web-prod
-   ops health
-   ops alert status
-   ops use local
-   ```
-
-4. **步骤四：自愈测试与演练 (模拟故障)**
-   ```bash
-   # 模拟停止该容器:
-   ssh root@web-prod "docker stop my-container-name"
-
-   # 手动触发一次探测或等待后台采集周期 (默认 60s):
-   # Ops-Monitor 将检测到容器处于 exited 状态，立即发送告警并执行 docker restart my-container-name 自愈！
-   ```
+# 2. 切换上下文或通过 ops node health 远程操作
+ops use web-prod
+ops health register --id prod --dir /app/my-backend --env .env
+ops health verify prod
+ops health
+ops alert status
+ops use local
+```
 
 ---
 
@@ -364,11 +349,11 @@ SERVICE_HEALTH_TIMEOUT_SECONDS=5         # 单次 HTTP 请求超时 (秒)
 ├── 3. 检查容器状态
 │    └── 运行 ops docker 查看所有容器是否正常 Up，是否存在高 CPU 或高内存容器
 │
-├── 4. 检查服务健康探活
-│    └── 运行 ops health 检查 HTTP 端点返回值
+├── 4. 检查三层服务健康与日志
+│    └── 运行 ops health 检查三层探活状态，运行 ops health logs [id] 查看容器日志，或 ops health verify <id> 验真
 │
-├── 5. 检查告警与自愈日志
-│    └── 运行 cat /var/log/ops-monitor/ops-alert.log 或 ops-daemon.log
+├── 5. 检查告警与自愈状态日志
+│    └── 查看 /var/log/ops-monitor/state/alert.state、service_health.state 与 journalctl -u ops-daemon -n 100
 │
 └── 6. 报告结论与建议自愈措施
 ```

@@ -465,7 +465,7 @@ ops_config_list() {
                 fi
             fi
         fi
-        printf "%-25s = %s\n" "${k}" "${v}"
+        printf "%-32s = %s\n" "${k}" "${v}"
     done
 }
 

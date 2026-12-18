@@ -327,8 +327,13 @@ _ops_alert_set_metric() {
             name="网络防抖连续次数"
             unit=" 次"
             ;;
+        container-mem|cmem)
+            config_key="ALERT_CONTAINER_MEM_THRESHOLD"
+            name="容器内存预警阈值"
+            unit="%"
+            ;;
         *)
-            ops_log_err "未知指标名称: '${target}' (支持: cpu, mem, disk, rx, tx, cooldown)"
+            ops_log_err "未知指标名称: '${target}' (支持: cpu, mem, disk, rx, tx, cooldown, container-mem)"
             return 1
             ;;
     esac
@@ -352,8 +357,11 @@ ops_alert_show_overview() {
     rx_mb=$(awk -v k="${rx_val:-0}" 'BEGIN { printf "%.2f", (k / 1024.0) }')
     tx_mb=$(awk -v k="${tx_val:-0}" 'BEGIN { printf "%.2f", (k / 1024.0) }')
 
-    # 2. 加载状态机
+    # 2. 加载状态机 (主机 + 服务健康缓存)
     _ops_alert_load_state
+    if declare -f _ops_service_load_state >/dev/null 2>&1; then
+        _ops_service_load_state
+    fi
 
     # 3. 加载阈值配置
     local cpu_thresh mem_thresh disk_thresh cpu_consecutive cooldown_min
@@ -470,32 +478,104 @@ EOF
     _format_alert_line "网络入站(RX)" "${rx_mb}" " MB/s" "${net_rx_thresh}" "${net_consecutive}" "NET_RX"
     _format_alert_line "网络出站(TX)" "${tx_mb}" " MB/s" "${net_tx_thresh}" "${net_consecutive}" "NET_TX"
 
+    local cmem_thresh
+    cmem_thresh=$(ops_config_get "ALERT_CONTAINER_MEM_THRESHOLD" "80")
+
+    local -a reg_confs=()
+    if declare -f ops_registry_list_confs >/dev/null 2>&1; then
+        local _rc
+        while IFS= read -r _rc; do
+            [[ -n "${_rc}" ]] && reg_confs+=("${_rc}")
+        done < <(ops_registry_list_confs)
+    fi
+
+    local -a cmem_alerts=()
+    local _sk
+    for _sk in "${!OPS_SERVICE_STATE[@]}"; do
+        if [[ "${_sk}" =~ ^CMEM_([A-Za-z0-9_]+)_STATE$ ]] && [[ "${OPS_SERVICE_STATE[${_sk}]}" == "ALERTED" ]]; then
+            local _cname="${BASH_REMATCH[1]}"
+            local _cmem_val="${OPS_SERVICE_STATE[CMEM_${_cname}_MEM]:->=${cmem_thresh}%}"
+            cmem_alerts+=("${_cname}(${_cmem_val})")
+        fi
+    done
+
     local srv_checks
     srv_checks=$(ops_config_get "SERVICE_HEALTH_CHECKS" "")
-    if [[ -n "${srv_checks}" ]]; then
+    if [[ ${#reg_confs[@]} -gt 0 || -n "${srv_checks}" || ${#cmem_alerts[@]} -gt 0 || "${cmem_thresh}" -gt 0 ]]; then
         cat <<EOF
 │
-│${COLOR_BOLD}  --- 业务服务健康探活与自愈 (Service Health) ---${COLOR_RESET}
+│${COLOR_BOLD}  --- 容器与业务服务预警状态 (Docker & Service Health) ---${COLOR_RESET}
 EOF
-        local sanitized_checks
-        sanitized_checks=$(echo "${srv_checks}" | tr ';' '\n')
-        while IFS= read -r item || [[ -n "${item}" ]]; do
-            item=$(echo "${item}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-            [[ -z "${item}" || "${item}" =~ ^# ]] && continue
-            IFS='|' read -r s_name s_url _ <<< "${item}"
-            [[ -z "${s_name}" || -z "${s_url}" ]] && continue
-            local s_key
-            s_key=$(echo "${s_name}" | tr -cd 'A-Za-z0-9_')
-            local s_st="${OPS_SERVICE_STATE[${s_key}_STATE]:-NORMAL}"
-            local s_code="${OPS_SERVICE_STATE[${s_key}_LAST_HTTP_CODE]:-200}"
-            local s_badge="${COLOR_GREEN}🟢 正常${COLOR_RESET}"
-            if [[ "${s_st}" == "COOLDOWN" || "${s_st}" == "ALERTED" ]]; then
-                s_badge="${COLOR_RED}🔴 故障自愈中${COLOR_RESET}"
-            elif [[ "${s_st}" == "SUSPECTED" ]]; then
-                s_badge="${COLOR_YELLOW}🟡 怀疑中${COLOR_RESET}"
+        if [[ "${cmem_thresh}" -gt 0 ]]; then
+            if [[ ${#cmem_alerts[@]} -gt 0 ]]; then
+                echo -e "│  [•] 容器内存阈值 : >= ${cmem_thresh}%  状态: ${COLOR_YELLOW}🟡 预警 (${cmem_alerts[*]})${COLOR_RESET}"
+            else
+                echo -e "│  [•] 容器内存阈值 : >= ${cmem_thresh}%  状态: ${COLOR_GREEN}🟢 正常${COLOR_RESET}"
             fi
-            printf "│  [•] %-14s : %-25s HTTP: %-4s 状态: %b\n" "${s_name}" "${s_url}" "${s_code}" "${s_badge}"
-        done <<< "${sanitized_checks}"
+        fi
+
+        if [[ ${#reg_confs[@]} -gt 0 ]]; then
+            local _c
+            for _c in "${reg_confs[@]}"; do
+                local _iid _cname _ikey _dock _hlth _sc _flap_u _sil_r _sil_f _now
+                _iid=$(ops_registry_get_var "${_c}" "INSTANCE_ID" "")
+                _cname=$(ops_registry_get_var "${_c}" "CONTAINER_NAME" "-")
+                [[ -z "${_iid}" ]] && continue
+                _ikey="INST_$(printf '%s' "${_iid}" | tr -cd 'A-Za-z0-9_')"
+                _dock="${OPS_SERVICE_STATE[${_ikey}_DOCKER]:-}"
+                _hlth="${OPS_SERVICE_STATE[${_ikey}_HEALTH]:-}"
+                _sc="${OPS_SERVICE_STATE[${_ikey}_SC_OVERALL]:-N/A}"
+                _flap_u="${OPS_SERVICE_STATE[${_ikey}_FLAP_UNTIL]:-0}"
+                _now=$(date +%s)
+                _sil_f=0
+                if declare -f ops_service_is_silenced >/dev/null 2>&1; then
+                    _sil_r=$(ops_service_is_silenced "${_iid}" || true)
+                    _sil_f="${_sil_r%%|*}"
+                fi
+
+                local _h_tag="未知"
+                if [[ -n "${_hlth}" ]]; then
+                    [[ "${_hlth%%|*}" == "1" ]] && _h_tag="OK" || _h_tag="FAIL"
+                fi
+
+                local _badge="${COLOR_GREEN}🟢 正常${COLOR_RESET}"
+                local _st_cont="${OPS_SERVICE_STATE[R_${_ikey}_container_STATE]:-OK}"
+                local _st_hlth="${OPS_SERVICE_STATE[R_${_ikey}_health_STATE]:-OK}"
+                local _st_sc="${OPS_SERVICE_STATE[R_${_ikey}_sc_endpoint_STATE]:-OK}"
+                if [[ "${_now}" -lt "${_flap_u}" ]]; then
+                    _badge="${COLOR_RED}🔴 熔断中${COLOR_RESET}"
+                elif [[ "${_sil_f}" -eq 1 ]]; then
+                    _badge="${COLOR_YELLOW}🟡 静默中${COLOR_RESET}"
+                elif [[ "${_st_cont}" == "FIRING" || "${_st_hlth}" == "FIRING" || "${_st_sc}" == "FIRING" || "${_sc}" == "error" ]]; then
+                    _badge="${COLOR_RED}🔴 异常${COLOR_RESET}"
+                elif [[ "${_st_cont}" == "PENDING" || "${_st_hlth}" == "PENDING" || "${_sc}" == "degraded" ]]; then
+                    _badge="${COLOR_YELLOW}🟡 预警${COLOR_RESET}"
+                fi
+                printf "│  [•] %-14s : %-20s /health=%-4s self-check=%-8s %b\n" "${_iid}" "${_cname}" "${_h_tag}" "${_sc}" "${_badge}"
+            done
+        fi
+
+        if [[ -n "${srv_checks}" ]]; then
+            local sanitized_checks
+            sanitized_checks=$(echo "${srv_checks}" | tr ';' '\n')
+            while IFS= read -r item || [[ -n "${item}" ]]; do
+                item=$(echo "${item}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+                [[ -z "${item}" || "${item}" =~ ^# ]] && continue
+                IFS='|' read -r s_name s_url _ <<< "${item}"
+                [[ -z "${s_name}" || -z "${s_url}" ]] && continue
+                local s_key
+                s_key=$(echo "${s_name}" | tr -cd 'A-Za-z0-9_')
+                local s_st="${OPS_SERVICE_STATE[${s_key}_STATE]:-NORMAL}"
+                local s_code="${OPS_SERVICE_STATE[${s_key}_LAST_HTTP_CODE]:-200}"
+                local s_badge="${COLOR_GREEN}🟢 正常${COLOR_RESET}"
+                if [[ "${s_st}" == "COOLDOWN" || "${s_st}" == "ALERTED" ]]; then
+                    s_badge="${COLOR_RED}🔴 故障自愈中${COLOR_RESET}"
+                elif [[ "${s_st}" == "SUSPECTED" ]]; then
+                    s_badge="${COLOR_YELLOW}🟡 怀疑中${COLOR_RESET}"
+                fi
+                printf "│  [•] %-14s : %-25s HTTP: %-4s 状态: %b\n" "${s_name}" "${s_url}" "${s_code}" "${s_badge}"
+            done <<< "${sanitized_checks}"
+        fi
     fi
 
     cat <<EOF
@@ -508,7 +588,8 @@ EOF
 ${COLOR_BOLD}└────────────────────────────────────────────────────────────────────────┘${COLOR_RESET}
 
 ${COLOR_BOLD}💡 极简操作命令:${COLOR_RESET}
-  • ${COLOR_CYAN}ops alert set <cpu|mem|disk|rx|tx|cooldown> <数值>${COLOR_RESET}  一键修改阈值 (例如: ops alert set cpu 90)
+  • ${COLOR_CYAN}ops alert set <cpu|mem|disk|rx|tx|cooldown|cmem> <数值>${COLOR_RESET}
+                                                          一键修改阈值 (例如: ops alert set cpu 90)
   • ${COLOR_CYAN}ops alert test${COLOR_RESET}                                      向已配置渠道发送测试告警
   • ${COLOR_CYAN}ops alert <start|stop|restart>${COLOR_RESET}                      一键启动 / 停止 / 重启后台监控服务
   • ${COLOR_CYAN}ops alert webhook <dingtalk|feishu|wecom|slack> <URL> [SECRET]${COLOR_RESET}
@@ -538,7 +619,7 @@ ops_alert_cli() {
             fi
             _ops_alert_set_metric "${target}" "${val}"
             ;;
-        cpu|mem|disk|rx|tx|cooldown)
+        cpu|mem|disk|rx|tx|cooldown|container-mem|cmem)
             local val="${1:-}"
             if [[ -z "${val}" ]]; then
                 echo "用法: ops alert ${sub} <数值>"

@@ -55,7 +55,33 @@ val_cpu=$(bash "${BASE_DIR}/ops.sh" config get ALERT_CPU_THRESHOLD)
 bash "${BASE_DIR}/ops.sh" alert mem 83 >/dev/null
 val_mem=$(bash "${BASE_DIR}/ops.sh" config get ALERT_MEM_THRESHOLD)
 [[ "${val_mem}" == "83" ]] || { echo "  [FAIL] ops alert mem 83 快捷设置失败"; exit 1; }
+
+bash "${BASE_DIR}/ops.sh" alert cmem 77 >/dev/null
+val_cmem=$(bash "${BASE_DIR}/ops.sh" config get ALERT_CONTAINER_MEM_THRESHOLD)
+[[ "${val_cmem}" == "77" ]] || { echo "  [FAIL] ops alert cmem 77 快捷设置失败"; exit 1; }
 echo "  [PASS] ops alert 快捷设置命令测试通过"
+
+# 3.2.1 ops status / ops alert 与服务健康状态联动测试
+mkdir -p "${TMP_DIR}/config/services.d" "${TMP_DIR}/data/state"
+cat > "${TMP_DIR}/config/services.d/demo.conf" <<'EOF'
+INSTANCE_ID="demo"
+CONTAINER_NAME="demo-c"
+HOST_PORT="4500"
+ENABLED="true"
+EOF
+cat > "${TMP_DIR}/data/state/service_health.state" <<'EOF'
+R_INST_demo_container_STATE=FIRING
+R_INST_demo_container_SEV=CRITICAL
+EOF
+status_svc_out=$(OPS_CONFIG_DIR="${TMP_DIR}/config" bash "${BASE_DIR}/ops.sh" status)
+echo "${status_svc_out}" | grep -q "CRITICAL" && echo "${status_svc_out}" | grep -q "服务健康:" || {
+    echo "  [FAIL] ops status 未正确联动三层服务 CRITICAL 状态: ${status_svc_out}"; exit 1
+}
+alert_svc_out=$(OPS_CONFIG_DIR="${TMP_DIR}/config" bash "${BASE_DIR}/ops.sh" alert)
+echo "${alert_svc_out}" | grep -q "容器内存阈值" && echo "${alert_svc_out}" | grep -q "demo" || {
+    echo "  [FAIL] ops alert 未正确展示容器内存阈值或已注册实例: ${alert_svc_out}"; exit 1
+}
+echo "  [PASS] ops status / ops alert 三层服务状态联动测试通过"
 
 # 3.3 ops docker / ops ps 实时容器监控测试
 docker_out=$(bash "${BASE_DIR}/ops.sh" docker)

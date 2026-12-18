@@ -18,39 +18,46 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 ```text
 +-----------------------------------------------------------------------------------------+
 |                                    1. 用户交互 / 接入层                                  |
-|  +-------------------------------------+       +-------------------------------------+  |
-|  |     SSH 登录感知探针 (Profile Hook)  |       |        统一 CLI 终端入口 (ops)       |  |
-|  |    (/etc/profile.d/ops-prompt.sh)   |       |   (TUI 仪表盘 / 历史大图 / 配置管理)   |  |
-|  +------------------+------------------+       +------------------+------------------+  |
-+---------------------|---------------------------------------------|---------------------+
-                      |                                             |
-                      v                                             v
+|  +----------------------------------+   +--------------------------------------------+  |
+|  |   SSH 登录感知探针 (Profile)     |   |          统一 CLI 终端入口 (ops.sh)        |  |
+|  |  (/etc/profile.d/ops-prompt.sh)  |   | (TUI看板 / Docker / 健康大盘 / 告警 / 节点) |  |
+|  +----------------+-----------------+   +---------------------+----------------------+  |
++-------------------|-------------------------------------------|-------------------------+
+                    |                                           | (支持 ops use 跨 SSH 透传)
+                    v                                           v
 +-----------------------------------------------------------------------------------------+
 |                                    2. 核心引擎层                                         |
-|  +---------------------+  +---------------------+  +---------------------------------+  |
-|  |     配置管理中心    |  |     指标采集引擎    |  |           告警评估引擎          |  |
-|  |  (优先级/导入/导出) |  | (/proc 解析/1min周期) |  |   (阈值比对/连续防抖/静默冷却)  |  |
-|  +----------+----------+  +----------+----------+  +----------------+----------------+  |
-|             |                        |                              |                   |
-|             v                        v                              v                   |
-|  +---------------------+  +---------------------+  +---------------------------------+  |
-|  |    字符图表渲染器   |  |    数据生命周期引擎 |  |        Webhook 适配管道         |  |
-|  | (Sparkline/Braille) |  |  (24h 轮转 / Gzip)  |  |  (Slack / 钉钉加签 / 飞书 / 企微) |  |
-|  +---------------------+  +----------+----------+  +---------------------------------+  |
-+--------------------------------------|--------------------------------------------------+
-                                       |
-                                       v
+|  +--------------------+  +--------------------+  +-----------------------------------+  |
+|  |    配置管理中心    |  |   主机指标采集引擎 |  |        主机告警评估状态机         |  |
+|  |  (优先级/导入/导出)|  | (/proc 解析/1min)  |  |   (CPU/MEM/DISK/NET 防抖与冷却)   |  |
+|  +---------+----------+  +---------+----------+  +-----------------+-----------------+  |
+|            |                       |                               |                    |
+|            v                       v                               v                    |
+|  +--------------------+  +--------------------+  +-----------------------------------+  |
+|  |  字符图表渲染器    |  |  数据生命周期引擎  |  |         Webhook 适配管道          |  |
+|  | (Sparkline/ASCII)  |  |  (滚动 / Tar.Gz)   |  |  (Slack / 钉钉加签 / 飞书 / 企微) |  |
+|  +--------------------+  +---------+----------+  +-----------------+-----------------+  |
+|                                    |                               ^                    |
+|  +---------------------------------+-------------------------------+-----------------+  |
+|  |             Docker 容器观测与三层业务服务健康自愈引擎 (API Spec v1.0)             |  |
+|  |  service_registry (services.d) -> self_check (AWK JSON) -> service_health (熔断)  |  |
+|  |  Layer 1: Docker Inspect/Stats | Layer 2: /health | Layer 3: /internal/self-check |  |
+|  +-----------------------------------------------------------------------------------+  |
++------------------------------------|----------------------------------------------------+
+                                     |
+                                     v
 +-----------------------------------------------------------------------------------------+
-|                                    3. 数据与存储层                                       |
+|                                    3. 数据与状态存储层                                   |
 |  +-----------------------------------+   +-------------------------------------------+  |
-|  |  内存缓冲区 (/dev/shm/ops-monitor)|   |  历史指标库 (/var/log/ops-monitor/current)|  |
-|  |  (瞬时状态/环形队列/文件排他锁)    |   |  (TSV 结构化存储，保留 1440 个采样点)     |  |
+|  |  配置与服务注册表 (/etc/ops-monitor)  |  历史指标库 (/var/log/ops-monitor/current) |  |
+|  |  - ops.conf (0600)                |   |  - metrics_YYYYMMDD.tsv (1440点/天)       |  |
+|  |  - services.d/*.conf (0700/0600)  |   |  - ${ARCHIVE_DIR}/metrics_*.tar.gz        |  |
 |  +-----------------------------------+   +-------------------------------------------+  |
-|                                          |                                              |
-|                                          v (若配置 ARCHIVE_DIR)                         |
-|                                  +-------------------------------------------+          |
-|                                  |  冷数据归档池 (${ARCHIVE_DIR}/metrics_*.gz) |         |
-|                                  +-------------------------------------------+          |
+|  +-----------------------------------------------------------------------------------+  |
+|  |  状态缓存与并发锁 (/var/log/ops-monitor/state & /var/run/ops-monitor)             |  |
+|  |  - alert.state / service_health.state / silence_<id>.until                        |  |
+|  |  - fd 200 数据写入锁 (ops-monitor.lock) + fd 201 可重入状态锁 (*.state.lock)      |  |
+|  +-----------------------------------------------------------------------------------+  |
 +-----------------------------------------------------------------------------------------+
 ```
 
@@ -59,39 +66,50 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 ## 3. 目录架构与模块分工
 
 ```text
-/opt/ops-monitor/
-├── ops.sh                  # [CLI 调度入口] 统一命令行路由、子命令分发 (软链至 /usr/local/bin/ops)
-├── install.sh              # [安装部署器] 环境校验、Systemd 注册、SSH 探针注入
-├── uninstall.sh            # [卸载清理器] 服务注销、探针剔除、数据清理
-├── build-deb.sh            # [打包工具] 快速生成 Debian .deb 安装包
+源码仓库 (/opt/ops-monitor/ 生产部署目标):
+├── ops.sh                  # [CLI 调度入口] 统一命令行路由、TUI 看板、daemon-run/cron-run 循环 (软链至 /usr/local/bin/ops)
+├── install.sh              # [安装部署器] 环境校验、目录初始化、Systemd 注册、SSH 探针注入
+├── uninstall.sh            # [卸载清理器] 服务注销、探针剔除、数据清理 (--purge)
+├── build-deb.sh            # [打包工具] 动态读取 OPS_VERSION 并构建标准 .deb 安装包 (dist/)
+├── link.sh                 # [开发辅助] 本地源码热更新软链接安装/卸载工具
 ├── debian/                 # [Debian 打包元数据]
-│   ├── control             # 架构、元数据与依赖定义 (bash, coreutils, awk, sed, grep, curl, openssl)
-│   ├── rules               # 构建规则
+│   ├── control             # 架构、元数据与依赖定义 (bash, coreutils, gawk|awk, sed, grep, curl, tar, gzip, openssl)
 │   ├── conffiles           # 声明升级保留配置文件 (/etc/ops-monitor/ops.conf)
-│   ├── postinst            # 安装后钩子 (创建运行用户/目录、赋权0600、配置并启动 systemd)
-│   ├── prerm               # 卸载前钩子 (停止 systemd 服务)
-│   └── postrm              # 卸载后钩子 (清理服务软链与临时数据)
+│   ├── postinst            # 安装后钩子 (创建运行目录与 0700 services.d、赋权 0600、配置并启动 systemd)
+│   ├── prerm               # 卸载前钩子 (停止并禁用 systemd 服务)
+│   └── postrm              # 卸载后钩子 (清理软链、服务文件及 purge 彻底清理)
 ├── config/
-│   ├── ops.conf.default    # 默认出厂模版（只读）
-│   └── ops.conf            # 当前生效的全局配置（权限 0600，软链至 /etc/ops-monitor/ops.conf）
+│   └── ops.conf.default    # 默认出厂配置模板（44 个白名单配置项）
 ├── lib/
-│   ├── collector.sh        # 指标采集核心（procfs 与 df 解析）
-│   ├── render.sh           # ANSI / UTF-8 字符图形渲染（Sparklines、Braille 点阵图）
-│   ├── docker.sh           # Docker 容器实时资源监控与 TUI 渲染引擎（含 Health/Restart/API 状态）
-│   ├── self_check.sh       # 零依赖纯 AWK JSON 解析与 /health + /internal/self-check 探针引擎
-│   ├── service_registry.sh # 容器化服务实例注册中心（services.d/*.conf，.env 自动解析）
-│   ├── service_health.sh   # 三层服务健康巡检、根因抑制与防震荡自愈引擎
-│   ├── node_mgr.sh         # 远程 SSH 多节点集群管理与一键切换中心
-│   ├── alert.sh            # 告警规则评估、连续触发计数器、冷却抑制
-│   ├── webhook.sh          # Webhook 适配器（DingTalk HMAC 加签、Slack Payload 封装）
-│   ├── storage.sh          # TSV 写入、24h 滚动淘汰与 Tar.Gz 归档流水线
-│   └── config_mgr.sh       # 配置 CRUD、语法校验、Base64 导入导出引擎
-├── data/
-│   ├── current/            # 当天滚动指标文件 (metrics_YYYYMMDD.tsv)
-│   └── state/              # 告警状态机缓存 (alert.state)
-└── systemd/
-    └── ops-daemon.service  # 守护进程定义文件 (每 60 秒常驻调度)
+│   ├── common.sh           # 基础公共库（路径自适应、0600 安全加固、ANSI 颜色、日志、fd 200/201 文件锁）
+│   ├── config_mgr.sh       # 配置 CRUD、44 项白名单与范围校验、脱敏掩码、无 eval Base64 导入导出
+│   ├── collector.sh        # 主机指标采集核心（/proc 解析与 df，自动忽略 docker/br-/veth 虚拟网卡）
+│   ├── storage.sh          # TSV 写入、保留天数计算与 Tar.Gz 归档流水线
+│   ├── webhook.sh          # Webhook 适配器（DingTalk HMAC 加签、Slack、飞书、企微，支持主机与服务分级告警）
+│   ├── alert.sh            # 主机指标告警状态机与统一告警中心 CLI (ops alert)
+│   ├── render.sh           # ANSI / UTF-8 字符图形渲染（Sparklines、进度条、24h ASCII 大图、状态卡片）
+│   ├── docker.sh           # Docker 容器实时资源监控与 TUI 渲染引擎（含 HEALTH/RST/API/SC 状态联动）
+│   ├── self_check.sh       # 零依赖纯 AWK JSON 解析、安全 .env 解析、脱敏与 /health + /internal/self-check 探针
+│   ├── service_registry.sh # 容器化服务实例注册中心（services.d/*.conf 0600 隔离，零明文 Token 落盘）
+│   ├── service_health.sh   # 三层服务健康巡检、根因抑制、防震荡熔断、容器内存防 OOM 预警、verify 与 silence
+│   └── node_mgr.sh         # 远程 SSH 多节点集群管理、上下文切换与批量热更新中心
+├── systemd/
+│   ├── ops-daemon.service  # 守护进程定义文件 (ExecStart=/opt/ops-monitor/ops.sh daemon-run)
+│   └── ops-prompt.sh       # SSH 交互式登录感知与自举引导探针 (/etc/profile.d/ops-prompt.sh)
+├── docs/
+│   ├── API_SPEC.md         # 通用后端健康与深度自检 API 规范 (v1.0)
+│   ├── skill.md            # AI Agent 技能与运维操作指南
+│   ├── AI_AGENT_PROMPT.md  # AI 工程开发规范提示词
+│   └── AI/                 # 架构、决策、目标、任务索引与会话状态文档
+├── examples/
+│   └── README.md           # 常用场景与实战命令手册
+└── tests/
+    └── run_tests.sh        # 统一测试运行器 (驱动 15 个单元测试与打包集成测试套件)
 ```
+
+> **运行时数据与配置落盘路径**：
+> - Root 模式：配置 `/etc/ops-monitor/{ops.conf,services.d/}`、指标与状态 `/var/log/ops-monitor/{current,state}`、锁与静默标记 `/var/run/ops-monitor/`。
+> - 非 Root 降级模式：`${XDG_CONFIG_HOME:-~/.config}/ops-monitor/`、`${XDG_DATA_HOME:-~/.local/share}/ops-monitor/`、`${XDG_RUNTIME_DIR:-/tmp}/ops-monitor-${UID}/`。
 
 ---
 
@@ -126,7 +144,7 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 2. **内存使用率**：读取 `/proc/meminfo`：
    $$\text{Mem\%} = \left(1 - \frac{\text{MemAvailable}}{\text{MemTotal}}\right) \times 100$$
 3. **磁盘使用率**：执行 `df -P /`，提取使用百分比及挂载点。
-4. **网络吞吐量**：解析 `/proc/net/dev`，对非 `lo` 网卡的 `rx_bytes` 与 `tx_bytes` 计算时间差分：
+4. **网络吞吐量**：解析 `/proc/net/dev`，过滤回环及 Docker 虚拟接口（`lo*`、`docker*`、`br-*`、`veth*`）避免容器流量重复计数，对物理网卡 `rx_bytes` 与 `tx_bytes` 计算时间差分：
    $$\text{Throughput (KB/s)} = \frac{\Delta\text{Bytes}}{1024 \times \Delta t}$$
 
 ### 4.3 命令行字符图表渲染引擎 (`lib/render.sh`)
@@ -183,35 +201,28 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 - **自动清理机制**：守护进程在每个采样周期执行轻量级清理判定：`find /var/log/ops-monitor/current/ -name "metrics_*.tsv" -mtime +1`。
 - **归档压缩流水线**：若 `ARCHIVE_DIR` 配置有效，旧指标文件被原子打包为 `metrics_YYYYMMDD.tar.gz` 后移入归档目录。
 
-### 4.5 告警引擎与 Webhook 调度中心 (`lib/alert.sh`, `lib/webhook.sh`)
+### 4.5 告警引擎、统一告警中心与 Webhook 调度 (`lib/alert.sh`, `lib/webhook.sh`)
+- **评估指标**：覆盖 CPU 使用率（默认连续 3 次防抖）、内存使用率（即时）、磁盘主分区使用率（即时）、网络入站/出站流量 `NET_RX`/`NET_TX`（MB/s，默认连续 3 次防抖）。
+- **统一管理 CLI (`ops alert`)**：一条命令展示守护进程状态、冷却配置、五项主机指标实时值/阈值/状态机及 Webhook 通道，支持 `ops alert set` / `ops alert reset` / `ops alert test` / `ops alert webhook`。
+
 ```text
 告警状态机模型:
-           [指标 <= 阈值]
+           [指标 < 阈值] (发送恢复通知)
          +----------------+
          |                |
          v                |
    +-----------+  超限   +-----------+ 达到连续次数   +-------------+
-   |   NORMAL  | ------> | SUSPECTED | -----------> |   ALERTED   |
+   |   NORMAL  | ------> | SUSPECTED | -----------> |  COOLDOWN   | (触发 Webhook，静默 30m)
    +-----------+         +-----------+              +------+------+
          ^                     |                           |
-         |                     | 恢复                      | 触发 Webhook
-         +---------------------+                           v
-                                                    +-------------+
-                                                    |  COOLDOWN   | (静默 30m)
-                                                    +-------------+
+         |                     | 恢复                      | 冷却期满仍超限 -> 重发告警
+         +---------------------+---------------------------+
 ```
 
 #### Webhook 协议与加签算法
-- **Slack 适配**：向 `WEBHOOK_SLACK_URL` 投递 Block Kit 结构体，支持颜色标注（危险红/警告黄）。
-- **钉钉 (DingTalk) 签名适配**：使用 OpenSSL 计算 HMAC-SHA256：
-  ```bash
-  timestamp=$(date +%s%3N)
-  string_to_sign="${timestamp}\n${WEBHOOK_DINGTALK_SECRET}"
-  sign=$(echo -ne "$string_to_sign" | openssl dgst -sha256 -hmac "$WEBHOOK_DINGTALK_SECRET" -binary | base64)
-  sign_encoded=$(curl -s -o /dev/null -w "%{url_effective}" --data-urlencode "sign=${sign}" "" | cut -c 6-)
-  target_url="${WEBHOOK_DINGTALK_URL}&timestamp=${timestamp}&sign=${sign_encoded}"
-  ```
-- **飞书 / 企业微信**：标准化 JSON Payload 投递，包含主机名、触发指标、当前数值、阈值及报警时间。
+- **Slack 适配**：向 `WEBHOOK_SLACK_URL` 投递 Attachments/Fields 结构体，支持颜色标注（正常绿 `#2eb886` / 预警黄 `#ecb22e` / 危险红 `#e01e5a`）。
+- **钉钉 (DingTalk) 签名适配**：使用 OpenSSL 计算 HMAC-SHA256，并在 AWK 中完成 URL 编码（`+`, `/`, `=`）后拼接 `timestamp` 与 `sign`。
+- **飞书 / 企业微信**：标准化互动卡片（Feishu）与 Markdown（WeCom）Payload 投递，同时提供 `ops_webhook_broadcast_service` 支持业务服务 `CRITICAL`/`WARNING`/`INFO(恢复)` 分级卡片通知。
 
 ### 4.6 配置管理与迁移子系统 (`lib/config_mgr.sh`)
 1. **配置加载优先级链**：
@@ -269,8 +280,30 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 系统支持去中心化的轻量级多服务器运维与一键切换：
 - **服务器注册表**：加密保存于 `~/.config/ops-monitor/nodes.conf` (0600 权限)。
 - **一键服务器切换中心 (`ops switch` / `ops s`)**：交互式数字直达切换当前机器，支持一键进入实时看板。
-- **全局上下文隔离 (`ops use <node>`)**：切换后所有命令（`ops`, `ops status`, `ops docker`, `ops alert`）自动作用于目标服务器。
-- **一键批量热更新 (`ops update --all`)**：一键并行/串行向所有已注册服务器推送最新 deb 安装包并完成无损升级。
+- **全局上下文隔离 (`ops use <node>`)**：切换后所有命令（`ops`, `ops status`, `ops docker`, `ops health`, `ops alert`, `ops history`）自动作用于目标服务器。
+- **一键批量热更新 (`ops update --all`)**：本地构建最新 `.deb` 安装包并通过 SSH 数据流依次向所有已注册服务器推送完成无损升级。
+
+### 4.10 Docker 后端服务三层健康巡检、自愈与预警子系统 (`lib/self_check.sh`, `lib/service_registry.sh`, `lib/service_health.sh`)
+参考 `ops/guardian` 规范，在不引入 Python/`jq` 的前提下实现了完整的后端服务三层监控与自愈闭环：
+
+1. **四层联动评估拓扑**：
+   - **Layer 0 (Docker Daemon)**：检查 Docker 引擎连通性；异常时触发 `HOST (Docker Daemon)` 告警并按 `ENABLE_INHIBITION` 抑制下层衍生告警。
+   - **Layer 1 (Container Inspect)**：通过 `docker inspect` 提取容器 `Running`、`Status`、`Health`、`OOMKilled`、`RestartCount`、`ExitCode`。
+   - **Layer 2 (轻量存活 `GET /health`)**：毫秒级 HTTP 探活（校验 HTTP 2xx 与 JSON `status`/`healthy` 语义）。
+   - **Layer 3 (深度自检 `GET /internal/self-check`)**：按 `SELF_CHECK_INTERVAL_SEC` 周期调用深度自检，通过 `curl -K -` 传递 `X-Internal-Health-Token`（避免命令行泄露），并用纯 AWK 状态机解析 `schemaVersion: "1.0"` JSON 响应。
+2. **统一规则状态机与根因抑制**：
+   - 所有规则遵循 `OK -> PENDING -> FIRING -> OK` 状态流转，支持连续失败防抖、分级退避冷却（`ALERT_REPEAT_BACKOFF_SEC`）、`WARNING` 升级 `CRITICAL` 破冷却立即告警（`ALERT_ESCALATE_BYPASS_COOLDOWN`）及连续稳定恢复确认（`RESOLVE_STABLE_COUNT`）。
+   - 根因抑制：Docker 挂断或容器异常时抑制 `/health` 与 `/internal/self-check` 告警；自检 `category=database` 异常时抑制 `category=scheduler` 衍生告警。
+3. **安全自愈与防震荡熔断**：
+   - 新版实例彻底弃用 `eval`，支持 `compose`（`docker compose up -d --no-deps`）与 `docker restart` 两种模式，受 `AUTO_RESTART_MAX_ATTEMPTS` 与 `AUTO_RESTART_BACKOFF_SEC` 约束。
+   - 若窗口 `FLAP_WINDOW_SEC` 内重启次数达到 `FLAP_MAX_RESTARTS`，触发 `FLAPPING` 熔断并在 `FLAP_COOLDOWN_SEC` 内暂停自动重启。
+4. **容器内存防 OOM 预警与孤儿发现**：
+   - 周期调用 `docker stats --no-stream` 对比 `ALERT_CONTAINER_MEM_THRESHOLD`（默认 `80%`），提前捕捉 V8 堆内存泄漏或容器隐式 OOM 风险。
+   - 可选配置 `DOCKER_SERVICE_LABEL` 自动告警未纳入 `services.d` 监管的同标签孤儿容器。
+5. **发布验真 (`ops health verify`) 与维护静默 (`ops health silence`)**：
+   - `verify` 依次执行前置依赖检查（Docker Daemon、最小磁盘空间 `PREFLIGHT_MIN_FREE_DISK_MB`、从 `.env` 提取 `DATABASE_URL` 检查本地数据库端口就绪）、`/health` 轮询及 `/internal/self-check?mode=full` 验真（`401`/`403` 快速失败，非关键降级按 `STARTUP_ALLOW_DEGRADED` 放行预警）。
+   - `silence <id> <秒|off>` 在 `${OPS_RUN_DIR}/silence_<id>.until` 写入静默期，暂停告警与自动重启。
+   - 继续向后兼容 `ops.conf` 中传统的 `SERVICE_HEALTH_CHECKS` 规则。
 
 ---
 
@@ -284,6 +317,7 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 ```
 
 ### 5.2 全局配置文件规范 (`ops.conf`)
+完整出厂模板见 [config/ops.conf.default](file:///ssd0/git/Ops-Monitor/config/ops.conf.default)（`lib/config_mgr.sh` 共受控管理 44 个白名单配置键）：
 ```ini
 # ==============================================================================
 # Ops-Monitor 生产配置文件 (权限必须为 0600)
@@ -292,13 +326,16 @@ Ops-Monitor 是一套基于原生 POSIX/Bash 构建的轻量级、无外部运�
 # --- 采集与保留策略 ---
 COLLECT_INTERVAL=60                     # 采样周期 (秒)
 RETENTION_DAYS=1                        # 本地分钟级指标保留天数
-ARCHIVE_DIR="/var/log/ops_archive"      # 归档目录 (为空则不归档直接删除)
+# ARCHIVE_DIR="/var/log/ops_archive"    # 归档目录 (为空则不归档直接删除)
 
-# --- 默认告警阈值 ---
+# --- 主机告警阈值与防抖 ---
 ALERT_CPU_THRESHOLD=85                  # CPU 告警阈值 (%)
 ALERT_CPU_CONSECUTIVE=3                 # CPU 连续超限触发次数 (防抖)
 ALERT_MEM_THRESHOLD=90                  # 内存告警阈值 (%)
 ALERT_DISK_THRESHOLD=85                 # 磁盘主分区告警阈值 (%)
+ALERT_NET_RX_THRESHOLD_MB=50            # 网络入站告警阈值 (MB/s, 0 关闭)
+ALERT_NET_TX_THRESHOLD_MB=50            # 网络出站告警阈值 (MB/s, 0 关闭)
+ALERT_NET_CONSECUTIVE=3                 # 网络流量连续超限次数
 ALERT_COOLDOWN_MINUTES=30               # 告警抑制冷却周期 (分钟)
 
 # --- Webhook 通信渠道 ---
@@ -306,6 +343,39 @@ WEBHOOK_SLACK_URL=""
 WEBHOOK_DINGTALK_URL=""
 WEBHOOK_DINGTALK_SECRET=""
 WEBHOOK_FEISHU_URL=""
+WEBHOOK_WECOM_URL=""
+
+# --- 传统轻量服务探活兼容配置 ---
+SERVICE_HEALTH_CHECKS=""
+SERVICE_HEALTH_CONSECUTIVE=2
+SERVICE_HEALTH_COOLDOWN_MINUTES=10
+SERVICE_HEALTH_TIMEOUT_SECONDS=5
+
+# --- 容器资源与三层深度自检配置 (API Spec v1.0) ---
+ALERT_CONTAINER_MEM_THRESHOLD=80        # 容器内存预警阈值 (%)
+SELF_CHECK_INTERVAL_SEC=60              # /internal/self-check 轮询周期 (秒)
+PROBE_HTTP_TIMEOUT_SEC=5                # HTTP 探针超时 (秒)
+CONTAINER_UNHEALTHY_PENDING=2           # 容器异常连续确认次数
+SELF_CHECK_ERROR_PENDING=2              # 自检 error 连续确认次数
+SELF_CHECK_DEGRADED_PENDING=3           # 自检 degraded 连续确认次数
+RESOLVE_STABLE_COUNT=3                  # 故障恢复连续稳定确认次数
+ALERT_REPEAT_BACKOFF_SEC="600,1800,3600,7200" # 阶梯防刷屏冷却 (秒)
+ALERT_ESCALATE_BYPASS_COOLDOWN="true"   # 升级 CRITICAL 突破冷却立即告警
+ENABLE_INHIBITION="true"                # 根因抑制开关
+SEND_RESOLVED_ALERTS="true"             # 恢复通知开关
+AUTO_RESTART_MAX_ATTEMPTS=3             # 单次故障最大自动重启次数
+AUTO_RESTART_BACKOFF_SEC="10,20,40"     # 自动重启退避间隔 (秒)
+FLAP_WINDOW_SEC=900                     # 震荡熔断统计窗口 (秒)
+FLAP_MAX_RESTARTS=3                     # 窗口内重启上限触发熔断
+FLAP_COOLDOWN_SEC=1800                  # 熔断冷却时长 (秒)
+STARTUP_ALLOW_DEGRADED="true"           # verify 允许非关键降级放行并预警
+STARTUP_HEALTH_WAIT_SEC=60              # verify 等待 /health 就绪超时 (秒)
+STARTUP_SELF_CHECK_RETRIES=3            # verify 深度自检重试次数
+STARTUP_RETRY_INTERVAL_SEC=10           # verify 重试间隔 (秒)
+PREFLIGHT_MIN_FREE_DISK_MB=1024         # verify 前置最小磁盘空间 (MB)
+PREFLIGHT_LOCAL_DB_WAIT_SEC=45          # verify 本机数据库端口等待超时 (秒)
+DOCKER_SERVICE_LABEL=""                 # 自动发现未注册孤儿容器的 Label
+ORPHAN_CONTAINER_ALERT="true"           # 未注册同标签容器告警开关
 ```
 
 ### 5.3 CLI 命令行规范全集
@@ -325,8 +395,10 @@ Docker 容器实时监控 (Docker Stats):
 
 三层服务健康检查与自愈 (Service Health - API Spec v1.0):
   ops health, ops service [推荐] 查看三层健康大盘 (Docker + /health + /internal/self-check)
-  ops health register ... 注册容器化服务实例 (自动解析 .env 中的 PORT/CONTAINER/TOKEN)
-  ops health verify <id>  执行前置依赖检查 + /health + /internal/self-check?mode=full 验真
+  ops health register --id <id> [--dir <path>] [--env <path>] [--container <name>] [--port <port>] [--auto-restart true|false] [--restart-mode auto|compose|docker|none]
+                          注册容器化服务实例 (自动解析 .env 中的 PORT/CONTAINER/TOKEN)
+  ops health verify <id> [--skip-preflight] [--no-alert] [--mode fast|full]
+                          执行前置依赖检查 + /health + /internal/self-check 验真
   ops health silence <id> <秒|off>
                           设置/解除维护静默 (发布重启期间屏蔽告警与自动重启)
   ops health <list|logs|unregister>
@@ -336,11 +408,12 @@ Docker 容器实时监控 (Docker Stats):
   ops alert, ops alert status
                           一条命令查看所有指标阈值、实时数值、状态机与服务启停状态
   ops alert set <指标> <数值>
-                          极简修改告警阈值 (支持: cpu, mem, disk, rx, tx, cooldown)
-  ops alert <start|stop|restart>
-                          一键启动 / 停止 / 重启告警后台守护服务
+                          极简修改告警阈值 (支持: cpu, mem, disk, rx, tx, cooldown, cmem)
+  ops alert reset         一键恢复所有主机告警阈值为出厂默认值
+  ops alert <start|stop|restart|enable|disable>
+                          一键管理告警后台守护服务与开机自启
   ops alert test          一键向已配置的 Webhook 发送一条模拟告警卡片
-  ops alert webhook <类型> <URL>
+  ops alert webhook <类型> <URL> [SECRET]
                           一键配置钉钉/飞书/企业微信/Slack 通知推送渠道
 
 多服务器集群与一键切换 (SSH 多节点):
@@ -356,6 +429,12 @@ Docker 容器实时监控 (Docker Stats):
   ops node list           列出所有已注册的远程服务器节点
   ops node status <名称>  远程探测并输出指定服务器的健康体检卡片
   ops node docker <名称>  远程查看指定服务器的 Docker 容器资源占用
+  ops node health <名称> [args...]
+                          远程查看或管理指定服务器的三层服务健康大盘
+  ops node alert <名称> [args...]
+                          远程查看或管理指定服务器的告警中心
+  ops node history <名称> [cpu|mem|disk|net]
+                          远程查看指定服务器的历史趋势大图
   ops node dashboard <名称>
                           通过 SSH 直接在终端打开远程服务器的实时监控看板
   ops node connect <名称>, ops ssh <名称>
@@ -393,19 +472,15 @@ Docker 容器实时监控 (Docker Stats):
 ## 6. 异常处理、安全性与并发控制
 
 ### 6.1 并发冲突与锁机制 (Concurrency Control)
-后台守护进程与 CLI 手动归档/写入之间通过 `flock` 文件锁进行互斥保护：
-```bash
-exec 200>/var/run/ops-monitor.lock
-if ! flock -n 200; then
-    echo "[WARN] 采集或归档任务正在执行中，跳过本次调度。" >&2
-    exit 0
-fi
-```
+系统采用双文件描述符排他锁分离机制，防止数据写入锁与状态机更新锁互相阻塞：
+- **数据写入/归档锁 (`fd 200` -> `ops_lock_acquire`)**：使用 `${OPS_LOCK_FILE}`（默认 `/var/run/ops-monitor.lock`），保护 TSV 写入与过期归档。
+- **状态文件锁 (`fd 201` -> `ops_state_lock_acquire`)**：支持可重入深度计数（`_OPS_STATE_LOCK_DEPTH`），分别保护 `alert.state.lock` 与 `service_health.state.lock` 的原子读写，并用复合块 `{ exec 200>...; } 2>/dev/null` 隔离重定向，避免污染全局 `stderr`。
 
 ### 6.2 安全加固与凭据保护
-- **权限沙箱**：安装脚本自动对配置文件执行 `chmod 600`。CLI 启动时若检测到配置权限高于 0600，强制告警或自动修复。
-- **命令注入防御**：配置导入解析模块严格禁止 `eval` 执行，仅通过严格的白名单键值校验与参数清洗。
-- **非 root 降级运行**：若非 root 用户执行 `ops`，系统自动将数据与配置落盘目录平滑降级至 `~/.config/ops-monitor/` 与 `~/.local/share/ops-monitor/`。
+- **权限沙箱**：安装脚本与运行时自动对 `ops.conf`、`services.d/*.conf`、`alert.state`、`service_health.state`、`nodes.conf` 执行 `chmod 0600`，`services.d/` 目录保持 `0700`。
+- **零明文密钥与防命令行泄露**：`services.d/*.conf` 不存储明文 `INTERNAL_HEALTH_TOKEN`，运行时安全解析 `.env`（禁止 `eval`/`source`）并通过 `curl -K -` 标准输入传递 `X-Internal-Health-Token`，防止 Token 暴露在 `ps` 进程参数中。
+- **命令注入防御**：配置导入解析模块严格禁止 `eval` 执行，仅通过 44 项白名单键值校验与参数清洗；新版与兼容路径服务自愈引擎均已彻底消除 `eval`。
+- **非 root 降级运行**：若非 root 用户执行 `ops`，系统自动将配置、数据与运行目录平滑降级至 `~/.config/ops-monitor/`、`~/.local/share/ops-monitor/` 与 `${XDG_RUNTIME_DIR:-/tmp}/ops-monitor-${UID}/`。
 
 ### 6.3 网络容灾与超时隔离
 所有 Webhook 请求均设置强超时约束：`curl --connect-timeout 3 --max-time 5 -s -f`，避免因网络抖动或目标网关阻塞挂起后台采集主线程。
@@ -419,23 +494,25 @@ fi
 # /etc/systemd/system/ops-daemon.service
 [Unit]
 Description=Ops-Monitor Metrics Collection and Alerting Daemon
+Documentation=https://github.com/xzsean666/Ops-Monitor
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/opt/ops-monitor/lib/collector.sh --daemon
+ExecStart=/opt/ops-monitor/ops.sh daemon-run
 Restart=always
 RestartSec=10s
 StandardOutput=null
 StandardError=journal
 LimitNOFILE=65535
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-### 7.2 Crontab 降级模式 (适用于 Docker / 精简 Alpine)
-在不支持 Systemd 的精简系统上，自动无缝降级为标准 Crontab 任务调度模式：
+### 7.2 Crontab / 降级 PID 模式 (适用于 Docker / 无 Systemd 容器环境)
+在不支持 Systemd 的精简系统上，`ops daemon start` 自动降级为 `nohup bash /opt/ops-monitor/ops.sh daemon-run` 后台进程跟踪（PID 文件位于 `${OPS_RUN_DIR}/ops-daemon.pid`），也可配置标准 Crontab 单步调度：
 ```cron
-* * * * * /opt/ops-monitor/lib/collector.sh --cron
+* * * * * /opt/ops-monitor/ops.sh cron-run
 ```
